@@ -73,6 +73,14 @@ release: setup
 		git push -f && \
 		echo "Pushed homebrew update to remote"
 
+# xcodebuild buries the verdict in a wall of log, so the tail is what a human reads.
+# The exit status has to survive that on purpose: Apple's /usr/bin/make (GNU Make
+# 3.81, "built for i386-apple-darwin11.3.0") ignores .SHELLFLAGS and invokes the
+# shell as `-c <recipe>` — measured, it drops `-o pipefail` — so a piped recipe
+# would report tail's status and exit 0 on a red suite. Captured by hand instead.
+# TEST_FILTER is overridable so a CI job can prove the zero-test guard below works.
+TEST_FILTER ?= $(PROJECT_NAME)Tests
+
 test: setup
 	@echo "Running tests..."
 	@mkdir -p $(BUILD_DIR)
@@ -81,8 +89,21 @@ test: setup
 		-configuration Debug \
 		-derivedDataPath $(DERIVED_DATA) \
 		-destination "platform=macOS,arch=arm64" \
-		-only-testing:$(PROJECT_NAME)Tests \
-		test 2>&1 | tail -30
+		-only-testing:$(TEST_FILTER) \
+		test > $(BUILD_DIR)/test.log 2>&1; \
+	status=$$?; \
+	tail -n 30 $(BUILD_DIR)/test.log; \
+	if [ $$status -ne 0 ]; then \
+		echo "test: xcodebuild exited $$status - full log at $(BUILD_DIR)/test.log"; \
+		exit $$status; \
+	fi; \
+	ran=$$(grep -Eo 'Executed [0-9]+ tests' $(BUILD_DIR)/test.log | head -1 | awk '{print $$2}'); \
+	if [ "$${ran:-0}" -eq 0 ]; then \
+		echo "test: 0 tests executed. -only-testing:$(TEST_FILTER) matched nothing,"; \
+		echo "       and xcodebuild reports that as TEST SUCCEEDED with exit 0."; \
+		exit 1; \
+	fi; \
+	echo "test: $$ran test(s) executed, all green"
 
 run: build
 	@$(EXECUTABLE)
