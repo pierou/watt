@@ -21,6 +21,7 @@ class PowerMetricsDaemon: ObservableObject {
     @Published var packagePower: Double = 0
 
     private var readTimer: Timer?
+    private var truncateTimer: Timer?
     private let sampleIntervalMs: Double = 1000
     private var lastFileModDate: Date?
     private var lastTruncateTime: Date = Date()
@@ -29,9 +30,11 @@ class PowerMetricsDaemon: ObservableObject {
 
     init() {
         checkInstallation()
+        startTruncationTimer()
     }
 
     deinit {
+        truncateTimer?.invalidate()
         stopReading()
     }
 
@@ -193,6 +196,8 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
     func stopReading() {
         readTimer?.invalidate()
         readTimer = nil
+        truncateTimer?.invalidate()
+        truncateTimer = nil
     }
 
     func setAppVisible(_ visible: Bool) {
@@ -210,6 +215,32 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
             self?.readMetricsFile()
         }
         readTimer?.tolerance = tolerance
+    }
+
+    // Run truncation every truncateIntervalSeconds regardless of app visibility.
+    // This prevents /tmp/watt_powermetrics.plist from growing unbounded when the
+    // app is closed (the read loop alone cannot truncate because it only fires
+    // when the app is in the foreground).
+    private func startTruncationTimer() {
+        truncateTimer = Timer.scheduledTimer(withTimeInterval: truncateIntervalSeconds, repeats: true) { [weak self] _ in
+            self?.truncateIfLarge()
+        }
+    }
+
+    private func truncateIfLarge() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: metricsFilePath) else { return }
+
+        do {
+            let attrs = try fm.attributesOfItem(atPath: metricsFilePath)
+            let fileSize = attrs[.size] as? UInt64 ?? 0
+            if fileSize > 1_000_000 && Date().timeIntervalSince(lastTruncateTime) > truncateIntervalSeconds {
+                truncateMetricsFile()
+                lastTruncateTime = Date()
+            }
+        } catch {
+            // Ignore — likely a permissions or path issue.
+        }
     }
 
     private func readMetricsFile() {
@@ -251,11 +282,6 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         guard plistData.count > 100,
               let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else { return }
         parseMetrics(plist)
-
-        if Date().timeIntervalSince(lastTruncateTime) > truncateIntervalSeconds && fileSize > 1_000_000 {
-            truncateMetricsFile()
-            lastTruncateTime = Date()
-        }
     }
 
     private func truncateMetricsFile() {
