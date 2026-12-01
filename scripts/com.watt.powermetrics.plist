@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  PROPOSED replacement for /Library/LaunchDaemons/com.watt.powermetrics.plist
+  NOT INSTALLED — needs root. Install sequence:
+
+    sudo cp ~/watt/scripts/powermetrics-cycle.sh /usr/local/sbin/powermetrics-cycle.sh
+    sudo chmod 755 /usr/local/sbin/powermetrics-cycle.sh
+    sudo cp ~/watt/scripts/com.watt.powermetrics.plist /Library/LaunchDaemons/com.watt.powermetrics.plist
+    sudo chown root:wheel /Library/LaunchDaemons/com.watt.powermetrics.plist
+    sudo launchctl bootout system /Library/LaunchDaemons/com.watt.powermetrics.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.watt.powermetrics.plist
+    sudo rm -f /tmp/watt_powermetrics.plist
+
+  Why a wrapper and not the plain powermetrics call: the daemon writes at a fixed file offset, so
+  truncating the feed frees blocks but the file re-inflates as sparse (measured 2026-12-01: 4.65 GB
+  logical, 192 MB allocated, climbing again). Only restarting powermetrics resets the offset. The
+  wrapper restarts it every 900 s, truncating first, which bounds the feed at ~35 MB.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.watt.powermetrics</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/usr/local/sbin/powermetrics-cycle.sh</string>
+        <string>900</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/powermetrics-cycle.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/powermetrics-cycle.log</string>
+</dict>
+</plist>

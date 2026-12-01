@@ -50,19 +50,24 @@ case "$MODE" in
     echo "This truncates $FEED to 0 in place. It frees the blocks even though root's powermetrics"
     echo "still holds the fd (the inode is resized), and the daemon is NOT interrupted — it just"
     echo "starts writing a fresh feed. The LaunchDaemon and Watt are both left running."
-    read -r '?Continue? [y/N] ' ok
+    read -r -p 'Continue? [y/N] ' ok
     [ "${ok:-n}" = "y" ] || { echo "aborted, nothing changed"; exit 0; }
     sudo -v
     sudo truncate -s 0 "$FEED"
     echo "after:"; show
     echo
-    echo "Bounded from here on only once the PATCHED app is running (the truncate lives in Swift,"
-    echo "not in the LaunchDaemon). See the --build line below."
+    echo "MEASURED 2026-12-01: this frees the blocks, but it does NOT bound the feed. powermetrics keeps"
+    echo "writing at its original offset, so the file re-inflates as a sparse file and the allocated blocks"
+    echo "climb again at ~2.7 GB/day (observed: 4.65 GB logical / 192 MB allocated, still growing)."
+    echo "The offset can only be reset by restarting powermetrics:"
+    echo "    ./scripts/reclaim-tmp-feed.sh --restart        (one-off, resets the offset now)"
+    echo "    scripts/powermetrics-cycle.sh + scripts/com.watt.powermetrics.plist  (durable, bounds it)"
+    echo "The app patch alone cannot fix this half of the bug - it truncates the same open fd."
     ;;
 
   --build)
     echo "BUILDING the patched app. This is CPU-heavy and will slow local inference for a few minutes."
-    read -r '?Continue? [y/N] ' ok
+    read -r -p 'Continue? [y/N] ' ok
     [ "${ok:-n}" = "y" ] || { echo "aborted"; exit 0; }
     cd "$(dirname "$0")/.."
     make build-release SIGN_IDENTITY=
@@ -76,7 +81,7 @@ case "$MODE" in
     echo "CAUTION. 'launchctl bootout system' stops the job and KeepAlive does NOT bring it back"
     echo "until it is bootstrapped again or Watt reinstalls the service. Use this only if a plain"
     echo "truncate did not free the space (i.e. the fd really is holding deleted blocks)."
-    read -r '?Continue? [y/N] ' ok
+    read -r -p 'Continue? [y/N] ' ok
     [ "${ok:-n}" = "y" ] || { echo "aborted"; exit 0; }
     sudo -v
     sudo launchctl bootout system "$PLIST" 2>/dev/null || sudo launchctl unload "$PLIST"
