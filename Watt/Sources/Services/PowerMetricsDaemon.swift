@@ -11,8 +11,6 @@ class PowerMetricsDaemon: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var lastError: String?
 
-    @Published var eCPUUsage: Double = 0
-    @Published var pCPUUsage: Double = 0
     @Published var gpuUsage: Double = 0
     @Published var aneUsage: Double = 0
     @Published var anePower: Double = 0
@@ -302,19 +300,15 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
     }
 
     private func parseMetrics(_ plist: [String: Any]) {
-        var (eCPU, pCPU, gpu, cpuPwr, gpuPwr, anePwr, pkgPwr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        // CPU usage is deliberately NOT taken from powermetrics here. Its cluster `idle_ratio`
+        // is a hardware idle-state / frequency-residency statistic that over-reports busy: on this
+        // machine the E-cluster reads ~77-100% even when the E cores are >90% idle per the kernel's
+        // own tick counters. CPU usage is measured from tick deltas in
+        // SystemMetricsService.sampleCpuUsage() instead. This sampler keeps the power readouts,
+        // where powermetrics is the right source.
+        var (gpu, cpuPwr, gpuPwr, anePwr, pkgPwr) = (0.0, 0.0, 0.0, 0.0, 0.0)
 
         if let proc = plist["processor"] as? [String: Any] {
-            if let clusters = proc["clusters"] as? [[String: Any]] {
-                var (eUsages, pUsages) = ([Double](), [Double]())
-                for c in clusters {
-                    guard let name = c["name"] as? String, let idle = c["idle_ratio"] as? Double else { continue }
-                    let usage = (1.0 - idle) * 100.0
-                    if name.hasPrefix("E") { eUsages.append(usage) } else { pUsages.append(usage) }
-                }
-                if !eUsages.isEmpty { eCPU = eUsages.reduce(0, +) / Double(eUsages.count) }
-                if !pUsages.isEmpty { pCPU = pUsages.reduce(0, +) / Double(pUsages.count) }
-            }
             if let e = proc["cpu_energy"] as? Double { cpuPwr = e / sampleIntervalMs }
             pkgPwr = ((proc["combined_power"] ?? proc["package_energy"]) as? Double ?? 0) / sampleIntervalMs
             if let e = proc["ane_energy"] as? Double { anePwr = e / sampleIntervalMs }
@@ -326,8 +320,6 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         }
 
         DispatchQueue.main.async {
-            self.eCPUUsage = min(max(eCPU, 0), 100)
-            self.pCPUUsage = min(max(pCPU, 0), 100)
             self.gpuUsage = min(max(gpu, 0), 100)
             self.aneUsage = min(max(anePwr > 0 ? (anePwr / 8.0) * 100.0 : 0, 0), 100)
             (self.anePower, self.cpuPower, self.gpuPower, self.packagePower) = (max(anePwr, 0), max(cpuPwr, 0), max(gpuPwr, 0), max(pkgPwr, 0))

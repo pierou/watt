@@ -9,7 +9,13 @@ class SystemMetricsService: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var memoryTimer: Timer?
+    private var cpuTimer: Timer?
     private var isAppVisible: Bool = false
+
+    // CPU usage is measured from kernel tick deltas (host_processor_info), not from
+    // powermetrics' idle_ratio. See sampleCpuUsage() below.
+    private var lastCpuTicks: [UInt64]?
+    private var cpuIsEfficiency: [Int: Bool] = [:]
 
     private let hostPort: mach_port_t = mach_host_self()
 
@@ -20,24 +26,28 @@ class SystemMetricsService: ObservableObject {
         readMemoryInfo()
         setupPowerMetricsBinding()
         startMemoryMonitoring()
+        startCpuMonitoring()
         powerMetricsDaemon.isInstalled ? powerMetricsDaemon.startReading() : powerMetricsDaemon.install()
     }
 
     deinit {
         memoryTimer?.invalidate()
+        cpuTimer?.invalidate()
     }
 
     private func setupPowerMetricsBinding() {
         powerMetricsDaemon.$isInstalled.removeDuplicates().receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.isReady = $0 }.store(in: &cancellables)
 
-        Publishers.CombineLatest4(powerMetricsDaemon.$eCPUUsage, powerMetricsDaemon.$pCPUUsage,
-                                   powerMetricsDaemon.$gpuUsage, powerMetricsDaemon.$aneUsage)
+        // GPU/ANE usage still come from the powermetrics feed. CPU usage is measured from
+        // kernel tick deltas in sampleCpuUsage() — see the CPU section below.
+        powerMetricsDaemon.$gpuUsage
             .throttle(for: .seconds(2), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] e, p, g, a in
-                self?.metrics.eCPU.usage = e; self?.metrics.pCPU.usage = p
-                self?.metrics.gpu.usage = g; self?.metrics.ane.usage = a
-            }.store(in: &cancellables)
+            .sink { [weak self] g in self?.metrics.gpu.usage = g }.store(in: &cancellables)
+
+        powerMetricsDaemon.$aneUsage
+            .throttle(for: .seconds(2), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] a in self?.metrics.ane.usage = a }.store(in: &cancellables)
 
         Publishers.CombineLatest4(powerMetricsDaemon.$cpuPower, powerMetricsDaemon.$gpuPower,
                                    powerMetricsDaemon.$anePower, powerMetricsDaemon.$packagePower)
@@ -106,9 +116,102 @@ class SystemMetricsService: ObservableObject {
         isAppVisible = visible
         powerMetricsDaemon.setAppVisible(visible)
         restartMemoryTimer()
+        restartCpuTimer()
     }
 
     private func startMemoryMonitoring() { restartMemoryTimer() }
+
+    // MARK: - CPU usage (kernel tick deltas — matches Activity Monitor / top)
+
+    private func startCpuMonitoring() {
+        cpuIsEfficiency = buildCpuTypeMap()
+        lastCpuTicks = readCpuTicks()
+        restartCpuTimer()
+    }
+
+    private func restartCpuTimer() {
+        cpuTimer?.invalidate()
+        let (interval, tolerance) = isAppVisible ? (1.0, 0.1) : (2.0, 0.5)
+        cpuTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.sampleCpuUsage()
+        }
+        cpuTimer?.tolerance = tolerance
+    }
+
+    /// logical CPU index -> isEfficiency, from IORegistry `cluster-type` ("E"/"P").
+    /// Machine-independent: correct for any Apple Silicon core configuration.
+    private func buildCpuTypeMap() -> [Int: Bool] {
+        var result = [Int: Bool]()
+        let matching = IOServiceMatching("IOPlatformDevice")
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return result }
+        defer { IOObjectRelease(iterator) }
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let dict = props?.takeRetainedValue() as? [String: Any],
+                  let cpuID = dict["logical-cpu-id"] as? Int else { continue }
+            if let type = dict["cluster-type"] as? Data, let firstByte = type.first {
+                result[cpuID] = (firstByte == 0x45) // 0x45 = 'E'
+            }
+        }
+        return result
+    }
+
+    /// Per-CPU [user, system, idle, nice] tick snapshot via host_processor_info.
+    private func readCpuTicks() -> [UInt64]? {
+        var cpuCount: natural_t = 0
+        var array: processor_info_array_t? = nil
+        var count: mach_msg_type_number_t = 0
+        let result = host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &cpuCount, &array, &count)
+        guard result == KERN_SUCCESS, let info = array else { return nil }
+        defer {
+            vm_deallocate(mach_task_self_,
+                          vm_address_t(UInt(bitPattern: OpaquePointer(info))),
+                          vm_size_t(count) * vm_size_t(MemoryLayout<integer_t>.stride))
+        }
+        let buffer = UnsafeMutableBufferPointer(start: info, count: Int(count))
+        var ticks = [UInt64]()
+        ticks.reserveCapacity(Int(cpuCount) * 4)
+        for cpu in 0..<Int(cpuCount) {
+            ticks.append(contentsOf: [UInt64(buffer[cpu*4]), UInt64(buffer[cpu*4+1]),
+                                      UInt64(buffer[cpu*4+2]), UInt64(buffer[cpu*4+3])])
+        }
+        return ticks
+    }
+
+    private func sampleCpuUsage() {
+        guard let current = readCpuTicks(), let previous = lastCpuTicks else { return }
+        lastCpuTicks = current
+        let cpuCount = current.count / 4
+        guard cpuCount > 0 else { return }
+
+        var eSum = 0.0, eCount = 0, pSum = 0.0, pCount = 0
+        var allSum = 0.0, allCount = 0
+        for cpu in 0..<cpuCount {
+            let user = Double(current[cpu*4]   &- previous[cpu*4])
+            let sys  = Double(current[cpu*4+1] &- previous[cpu*4+1])
+            let idle = Double(current[cpu*4+2] &- previous[cpu*4+2])
+            let nice = Double(current[cpu*4+3] &- previous[cpu*4+3])
+            let total = user + sys + idle + nice
+            guard total > 0 else { continue }
+            let busy = (user + sys + nice) / total * 100
+            allSum += busy; allCount += 1
+            if cpuIsEfficiency[cpu] == true { eSum += busy; eCount += 1 }
+            else if cpuIsEfficiency[cpu] == false { pSum += busy; pCount += 1 }
+        }
+
+        let overall = allCount > 0 ? allSum / Double(allCount) : 0
+        // If the core-type map is unavailable, show overall usage rather than blank tiles.
+        let eUsage = eCount > 0 ? eSum / Double(eCount) : overall
+        let pUsage = pCount > 0 ? pSum / Double(pCount) : overall
+        DispatchQueue.main.async {
+            self.metrics.eCPU.usage = min(max(eUsage, 0), 100)
+            self.metrics.pCPU.usage = min(max(pUsage, 0), 100)
+            self.objectWillChange.send()
+        }
+    }
 
     private func restartMemoryTimer() {
         memoryTimer?.invalidate()
