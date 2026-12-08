@@ -315,6 +315,14 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         }
 
         if let g = plist["gpu"] as? [String: Any] {
+            // GPU `idle_ratio` is VERIFIED HONEST here (2026-12-08) — do not "fix" it like the CPU
+            // one above. Unlike the E-cluster's residency stat, the GPU's idle_ratio tracks real
+            // load: measured idle 0.80-0.94 @ 41-100 mW / ~470 MHz, Metal burn 0.000 @ 35-39 W /
+            // 1398 MHz, decay 0.52 @ 14 W — and gpu_energy (independent) corroborates every point.
+            // When this tile pins near 100% it is because the GPU genuinely is busy (on this machine:
+            // oMLX serving 100k-token prompts, SSD prefetch/cache rebuilds between turns, Spotlight).
+            // The IORegistry "Renderer/Device Utilization %" fields are NOT a better source: they read
+            // 0 at 33 W and 100 at 0.3 W (stale/aliased snapshots) — checked same day.
             if let idle = g["idle_ratio"] as? Double { gpu = (1.0 - idle) * 100.0 }
             if let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
