@@ -32,7 +32,15 @@ while :; do
   : > "$FEED"
   /usr/bin/powermetrics --samplers cpu_power,gpu_power,ane_power -f plist -i 1000 -o "$FEED" &
   pid=$!
-  sleep "$CYCLE"
+  # Poll instead of one long sleep: if powermetrics dies early (crash), restart it at once
+  # instead of leaving the feed empty for the rest of the cycle. launchd only watches THIS
+  # script, so nothing else would bounce a dead powermetrics until the cycle ends.
+  elapsed=0
+  while [ "$elapsed" -lt "$CYCLE" ]; do
+    sleep 5
+    elapsed=$((elapsed + 5))
+    kill -0 "$pid" 2>/dev/null || break
+  done
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   sz=$(stat -f '%z' "$FEED" 2>/dev/null || echo 0)

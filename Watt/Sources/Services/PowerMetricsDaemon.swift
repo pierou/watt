@@ -215,10 +215,14 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         readTimer?.tolerance = tolerance
     }
 
-    // Run truncation every truncateIntervalSeconds regardless of app visibility.
-    // This prevents /tmp/watt_powermetrics.plist from growing unbounded when the
-    // app is closed (the read loop alone cannot truncate because it only fires
-    // when the app is in the foreground).
+    // Best-effort tail truncate every truncateIntervalSeconds, independent of app visibility.
+    // REALITY CHECK (2026-12-08): this CANNOT bound the feed. The file is root:wheel mode 644,
+    // so a user-run Watt can never open it for writing; and powermetrics writes at a fixed file
+    // offset, so truncation only leaves a sparse file that re-inflates — only restarting the
+    // process resets the offset (measured 2026-12-01: 4.65 GB logical / 192 MB allocated).
+    // The durable fix is the root cycling wrapper: scripts/powermetrics-cycle.sh installed via
+    // scripts/install-cycle-paste.sh (one sudo run by the user). Kept here as harmless
+    // best-effort; do not rely on it for bounding.
     private func startTruncationTimer() {
         truncateTimer = Timer.scheduledTimer(withTimeInterval: truncateIntervalSeconds, repeats: true) { [weak self] _ in
             self?.truncateIfLarge()
@@ -288,7 +292,12 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         let fileSize = handle.seekToEndOfFile()
         guard fileSize > 100_000 else { return }
 
-        handle.seek(toFileOffset: fileSize - 32768)
+        // Scan back up to 1 MB for the last NUL separator. Samples are ~38 KB each and the NUL
+        // sits at the END of each document, so a 32 KB tail window frequently contains no NUL at
+        // all and the truncate silently skips (measured 2026-12-08: tail 32 KB = 0 NULs while the
+        // feed sat at 262 MB and grew ~137 MB/h).
+        let scanSize = min(fileSize, 1_048_576)
+        handle.seek(toFileOffset: fileSize - scanSize)
         let lastData = handle.readDataToEndOfFile()
         guard let nullIdx = lastData.firstIndex(of: 0) else { return }
         let cleanData = Data(lastData.suffix(from: lastData.index(after: nullIdx)))
