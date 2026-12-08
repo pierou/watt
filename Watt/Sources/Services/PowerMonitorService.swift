@@ -154,7 +154,7 @@ class PowerMonitorService: ObservableObject {
 
     private var timer: DispatchSourceTimer?
     private var lastReadingTime: Date
-    private var lastPowerReading: Double = 0
+    private var lastWallReading: Double = 0
     private let smcReader = SMCReader()
     private var currentDateString: String = ""
     private var isAppVisible: Bool = false
@@ -459,11 +459,21 @@ class PowerMonitorService: ObservableObject {
                 self.batteryPower = newBatteryPower
             }
 
+            // Charge power (W, positive = charging): IORegistry gauge V × I primary
+            // (amperage negative = discharging, positive = charging), SMC SBAP fallback —
+            // the same pair updateBatteryRate() uses. SBAP alone missed charging power.
+            let chargingW: Double
+            if let b = battery, b.voltage > 0, abs(b.amperage) > 0.5 {
+                chargingW = b.voltage * b.amperage / 1000.0
+            } else {
+                chargingW = -newBatteryPower
+            }
+
+            // What the wall delivers: system draw plus battery charging/discharging.
+            // On battery the wall delivers nothing (its energy was counted when charged).
             var newWallPower: Double
-            if self.batteryPower < 0 {
-                newWallPower = self.systemPower + abs(self.batteryPower)
-            } else if battery?.isPluggedIn == true {
-                newWallPower = max(0, self.systemPower - self.batteryPower)
+            if battery?.isPluggedIn == true {
+                newWallPower = max(0, self.systemPower + chargingW)
             } else {
                 newWallPower = 0
             }
@@ -503,8 +513,12 @@ class PowerMonitorService: ObservableObject {
 
         checkDayChange()
 
-        if currentPower > 0 || lastPowerReading > 0 {
-            let avgPower = (currentPower + lastPowerReading) / 2.0
+        // Accounting basis (decision 2026-12-08): what the WALL delivers, in every case.
+        // Plugged in: system draw + battery charging. On battery: zero — that energy was
+        // already counted when it was pulled from the wall at charge time, so battery
+        // discharge is never counted separately (the same Wh would be counted twice).
+        if wallPower > 0 || lastWallReading > 0 {
+            let avgPower = (wallPower + lastWallReading) / 2.0
             if avgPower > 0 {
                 let energyDelta = avgPower * timeDelta
                 todayEnergyUsed += energyDelta
@@ -526,7 +540,7 @@ class PowerMonitorService: ObservableObject {
 
         updateBatteryRate()
 
-        lastPowerReading = currentPower
+        lastWallReading = wallPower
         lastReadingTime = now
     }
 
@@ -829,10 +843,11 @@ class PowerMonitorService: ObservableObject {
         return Double(value)
     }
 
-    /// Cost of the current draw at the rate in force right now.
+    /// Cost of what the wall is delivering at the rate in force right now (wall basis,
+    /// like the energy accounting: zero on battery).
     var costPerHour: Double {
-        guard currentPower > 0 else { return 0 }
-        return (currentPower / 1000.0) * tariff.rate(at: Date())
+        guard wallPower > 0 else { return 0 }
+        return (wallPower / 1000.0) * tariff.rate(at: Date())
     }
 
     var todayCost: Double {
