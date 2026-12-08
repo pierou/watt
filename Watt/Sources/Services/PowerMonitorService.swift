@@ -114,6 +114,9 @@ class PowerMonitorService: ObservableObject {
 
     @Published private(set) var currentPower: Double = 0
     @Published private(set) var wallPower: Double = 0
+    /// True while the user has declared the current wall is not theirs to pay
+    /// (coffee shop, train...). Cost and energy stop accumulating; metering continues.
+    @Published private(set) var notPayingWall: Bool = false
     @Published private(set) var batteryPower: Double = 0
     @Published private(set) var systemPower: Double = 0
     private let powerChangeThreshold: Double = 0.2
@@ -176,6 +179,9 @@ class PowerMonitorService: ObservableObject {
         static let currency = "com.watt.currency"
         static let lifetimeOffPeakEnergy = "com.watt.lifetimeOffPeakEnergy"
         static let todayOffPeakEnergy = "com.watt.todayOffPeakEnergy"
+        // Not persisted on purpose: the "I don't pay this wall" pause is session-scoped —
+        // a fresh launch always meters again. See setNotPayingWall().
+        static let notPayingWall = "com.watt.notPayingWall"
     }
 
     init() {
@@ -279,6 +285,16 @@ class PowerMonitorService: ObservableObject {
     }
 
     // MARK: Pricing controls
+
+    /// Declares (or retracts) that the wall being drawn from is not paid by the user.
+    /// Session-scoped: not stored, so a fresh launch meters again. Energy accounting
+    /// stops while it is set (the W tile and history chart keep working); cost
+    /// displays follow the totals, so they freeze too.
+    func setNotPayingWall(_ on: Bool) {
+        DispatchQueue.main.async {
+            self.notPayingWall = on
+        }
+    }
 
     func setElectricityCost(_ cost: Double) {
         DispatchQueue.main.async {
@@ -517,7 +533,9 @@ class PowerMonitorService: ObservableObject {
         // Plugged in: system draw + battery charging. On battery: zero — that energy was
         // already counted when it was pulled from the wall at charge time, so battery
         // discharge is never counted separately (the same Wh would be counted twice).
-        if wallPower > 0 || lastWallReading > 0 {
+        // While the user declares the wall is not theirs (notPayingWall), nothing
+        // accumulates: metering continues, billing pauses (session-scoped).
+        if !notPayingWall, wallPower > 0 || lastWallReading > 0 {
             let avgPower = (wallPower + lastWallReading) / 2.0
             if avgPower > 0 {
                 let energyDelta = avgPower * timeDelta
@@ -540,7 +558,9 @@ class PowerMonitorService: ObservableObject {
 
         updateBatteryRate()
 
-        lastWallReading = wallPower
+        // lastWallReading is always advanced, so a pause/resume boundary integrates
+        // only the wall time on the paying side of it.
+        lastWallReading = notPayingWall ? 0 : wallPower
         lastReadingTime = now
     }
 

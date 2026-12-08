@@ -95,9 +95,9 @@ struct ContentView: View {
                     SystemMetricsSection(metricsService: systemMetrics)
                     PowerFlowSection(powerMonitor: powerMonitor)
                     BatterySection(powerMonitor: powerMonitor)
-                    if powerMonitor.tariff.isTimeOfUse {
-                        RateSection(powerMonitor: powerMonitor)
-                    }
+                    // Always shown: it also carries the "I don't pay this wall" button,
+                    // which must work under a flat tariff too (coffee shop, train...).
+                    RateSection(powerMonitor: powerMonitor)
                     HistorySection(powerMonitor: powerMonitor)
                 }
                 .padding(.horizontal, 14)
