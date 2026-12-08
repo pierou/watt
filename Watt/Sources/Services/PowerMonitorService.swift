@@ -115,7 +115,7 @@ class PowerMonitorService: ObservableObject {
     @Published private(set) var currentPower: Double = 0
     @Published private(set) var wallPower: Double = 0
     /// True while the user has declared the current wall is not theirs to pay
-    /// (coffee shop, train...). Cost and energy stop accumulating; metering continues.
+    /// (coffee shop, train...). Metering continues; only cost stops accumulating.
     @Published private(set) var notPayingWall: Bool = false
     @Published private(set) var batteryPower: Double = 0
     @Published private(set) var systemPower: Double = 0
@@ -533,9 +533,9 @@ class PowerMonitorService: ObservableObject {
         // Plugged in: system draw + battery charging. On battery: zero — that energy was
         // already counted when it was pulled from the wall at charge time, so battery
         // discharge is never counted separately (the same Wh would be counted twice).
-        // While the user declares the wall is not theirs (notPayingWall), nothing
-        // accumulates: metering continues, billing pauses (session-scoped).
-        if !notPayingWall, wallPower > 0 || lastWallReading > 0 {
+        // While the user declares the wall is not theirs (notPayingWall), metering
+        // continues but cost stops accumulating (session-scoped).
+        if wallPower > 0 || lastWallReading > 0 {
             let avgPower = (wallPower + lastWallReading) / 2.0
             if avgPower > 0 {
                 let energyDelta = avgPower * timeDelta
@@ -558,9 +558,7 @@ class PowerMonitorService: ObservableObject {
 
         updateBatteryRate()
 
-        // lastWallReading is always advanced, so a pause/resume boundary integrates
-        // only the wall time on the paying side of it.
-        lastWallReading = notPayingWall ? 0 : wallPower
+        lastWallReading = wallPower
         lastReadingTime = now
     }
 
@@ -864,14 +862,16 @@ class PowerMonitorService: ObservableObject {
     }
 
     /// Cost of what the wall is delivering at the rate in force right now (wall basis,
-    /// like the energy accounting: zero on battery).
+    /// like the energy accounting: zero on battery). Zero while the wall is declared
+    /// not paid — metering keeps running, only cost pauses.
     var costPerHour: Double {
-        guard wallPower > 0 else { return 0 }
+        guard wallPower > 0, !notPayingWall else { return 0 }
         return (wallPower / 1000.0) * tariff.rate(at: Date())
     }
 
     var todayCost: Double {
-        cost(of: todayEnergyUsed, offPeak: todayOffPeakEnergyUsed)
+        guard !notPayingWall else { return 0 }
+        return cost(of: todayEnergyUsed, offPeak: todayOffPeakEnergyUsed)
     }
 
     /// Share of today's metered energy that fell in an off-peak window, 0...1.

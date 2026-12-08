@@ -6,7 +6,6 @@ import SwiftUI
 /// metering tick, so a band flip appears within a few seconds without extra timers.
 struct RateSection: View {
     @ObservedObject var powerMonitor: PowerMonitorService
-    @State private var confirmNotPaying = false
 
     var body: some View {
         let tariff = powerMonitor.tariff
@@ -43,48 +42,22 @@ struct RateSection: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                // "I don't pay this wall" — coffee shop, train, hotel. Session-scoped:
-                // a fresh launch meters again. Cost/Today stop accumulating; the W tile
-                // and the history chart keep working.
                 HStack(spacing: 6) {
-                    if powerMonitor.notPayingWall {
-                        Image(systemName: "cup.and.saucer.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
-                            .frame(width: 14)
-                        Text("Not paying — cost paused")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.orange)
-                    } else {
-                        Button(action: { confirmNotPaying = true }) {
-                            Label("I don't pay this wall", systemImage: "cup.and.saucer")
-                        }
-                        .buttonStyle(FooterButtonStyle())
+                    Button(powerMonitor.notPayingWall ? "Paying again" : "I don't pay this wall") {
+                        powerMonitor.setNotPayingWall(!powerMonitor.notPayingWall)
                     }
+                    .buttonStyle(FooterButtonStyle())
 
                     Spacer()
 
                     if powerMonitor.notPayingWall {
-                        Button("Resume metering") {
-                            powerMonitor.setNotPayingWall(false)
-                        }
-                        .buttonStyle(FooterButtonStyle())
+                        Text("cost paused")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
             .padding(.vertical, 1)
-        }
-        .confirmationDialog(
-            "I don't pay this wall",
-            isPresented: $confirmNotPaying,
-            titleVisibility: .visible
-        ) {
-            Button("Pause cost", role: .cancel) {
-                powerMonitor.setNotPayingWall(true)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Cost and today's energy stop accumulating while this wall is in use. Metering and the power display keep running; relaunch the app to resume automatically.")
         }
     }
 }
