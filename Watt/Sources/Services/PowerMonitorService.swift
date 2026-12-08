@@ -536,13 +536,27 @@ class PowerMonitorService: ObservableObject {
             return
         }
 
-        let maxCapacityWh = Double(battery.maxCapacity) * battery.nominalVoltage / 1000.0
+        // Real pack voltage (it sags/rises under load); nominal only as a fallback.
+        let packVolts = battery.voltage > 0 ? battery.voltage : battery.nominalVoltage
+        let maxCapacityWh = Double(battery.maxCapacity) * packVolts / 1000.0
         guard maxCapacityWh > 0 else {
             batteryRatePerMinute = 0
             return
         }
 
-        let chargingPower = -batteryPower
+        // Charge power in W, positive = charging.
+        // Primary source: the IORegistry battery gauge, V × I — amperage is in mA and
+        // Apple Silicon's gauge reports it NEGATIVE while discharging, POSITIVE while
+        // charging (same source Activity Monitor uses; macpow reads it this way on
+        // M1-M5). The SMC `SBAP` key stays only as a fallback when the gauge reads
+        // zero or is absent — SBAP alone left this tile pinned at 0 (2026-12-08).
+        let chargingPower: Double
+        if battery.voltage > 0 && abs(battery.amperage) > 0.5 {
+            chargingPower = battery.voltage * battery.amperage / 1000.0
+        } else {
+            chargingPower = -batteryPower
+        }
+
         batteryRatePerMinute = (chargingPower / maxCapacityWh) * 100.0 / 60.0
     }
 
