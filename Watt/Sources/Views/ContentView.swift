@@ -369,32 +369,40 @@ struct PowerFlowSection: View {
 
     private var isBatteryCharging: Bool { batteryPower < -0.5 }
     private var isBatteryDischarging: Bool { batteryPower > 0.5 }
+    /// Total delivery across all attached USB-C ports, W.
+    private var totalUSBPower: Double { powerMonitor.usbPorts.reduce(0) { $0 + $1.watts } }
+    /// Input through USB-C ports (dock/display feeding the Mac), W.
+    private var powerInputViaUSB: Bool { powerMonitor.powerInputViaUSB }
+    /// The machine's own draw: system metering includes USB delivery, so
+    /// subtract it to show compute/storage separately from peripherals.
+    private var systemPowerNet: Double { max(0, systemPower - totalUSBPower) }
 
     var body: some View {
         NativeSectionView(title: "Power Flow") {
             HStack(alignment: .center, spacing: 6) {
-                if isPluggedIn && isBatteryDischarging {
+                if isPluggedIn {
                     VStack(spacing: 4) {
-                        PowerNodeView(
-                            label: "Wall",
-                            value: String(format: "%.1fW", wallPower),
-                            icon: "bolt.fill",
-                            color: .orange
-                        )
-                        PowerNodeView(
-                            label: "Battery",
-                            value: String(format: "%.1fW", batteryPower),
-                            icon: batteryIcon(for: powerMonitor.batteryInfo?.currentCapacity ?? 50),
-                            color: .orange
-                        )
+                        // One input node, labelled by the path the power
+                        // actually takes: the MagSafe transport is active for
+                        // the power cable; external power without it arrives
+                        // through a USB-C port. Same look either way.
+                        if wallPower >= 0.05 {
+                            PowerNodeView(
+                                label: powerInputViaUSB ? "USB In" : "Power Cable",
+                                value: String(format: "%.1fW", wallPower),
+                                icon: "bolt.fill",
+                                color: .orange
+                            )
+                        }
+                        if isBatteryDischarging {
+                            PowerNodeView(
+                                label: "Battery",
+                                value: String(format: "%.1fW", batteryPower),
+                                icon: batteryIcon(for: powerMonitor.batteryInfo?.currentCapacity ?? 50),
+                                color: .orange
+                            )
+                        }
                     }
-                } else if isPluggedIn {
-                    PowerNodeView(
-                        label: "Wall",
-                        value: String(format: "%.1fW", wallPower),
-                        icon: "bolt.fill",
-                        color: .orange
-                    )
                 } else {
                     PowerNodeView(
                         label: "Battery",
@@ -412,10 +420,20 @@ struct PowerFlowSection: View {
                     VStack(spacing: 4) {
                         PowerNodeView(
                             label: "System",
-                            value: String(format: "%.1fW", systemPower),
+                            value: String(format: "%.1fW", systemPowerNet),
                             icon: "laptopcomputer",
                             color: .blue
                         )
+                        // One node per attached port, including a freshly
+                        // replugged one still waiting for its metered watts.
+                        ForEach(powerMonitor.usbPorts) { port in
+                            PowerNodeView(
+                                label: "USB \(port.portIndex)",
+                                value: port.watts >= 0.05 ? String(format: "%.1fW", port.watts) : "—",
+                                icon: "cable.coaxial",
+                                color: .purple
+                            )
+                        }
                         PowerNodeView(
                             label: "Battery",
                             value: String(format: "%.1fW", abs(batteryPower)),
@@ -424,12 +442,22 @@ struct PowerFlowSection: View {
                         )
                     }
                 } else {
-                    PowerNodeView(
-                        label: "System",
-                        value: String(format: "%.1fW", systemPower),
-                        icon: "laptopcomputer",
-                        color: .blue
-                    )
+                    VStack(spacing: 4) {
+                        PowerNodeView(
+                            label: "System",
+                            value: String(format: "%.1fW", systemPowerNet),
+                            icon: "laptopcomputer",
+                            color: .blue
+                        )
+                        ForEach(powerMonitor.usbPorts) { port in
+                            PowerNodeView(
+                                label: "USB \(port.portIndex)",
+                                value: port.watts >= 0.05 ? String(format: "%.1fW", port.watts) : "—",
+                                icon: "cable.coaxial",
+                                color: .purple
+                            )
+                        }
+                    }
                 }
             }
             .animation(.easeInOut(duration: 0.25), value: flowLayoutKey)
@@ -439,10 +467,9 @@ struct PowerFlowSection: View {
     /// Changes whenever the number of rows on either side flips, so the
     /// resize can animate smoothly instead of snapping the whole window.
     private var flowLayoutKey: Int {
-        (isPluggedIn ? 1 : 0) | (isBatteryCharging ? 2 : 0) | (isBatteryDischarging ? 4 : 0)
+        (isPluggedIn ? 1 : 0) | (isBatteryCharging ? 2 : 0) | (isBatteryDischarging ? 4 : 0) | (powerMonitor.usbPorts.isEmpty ? 0 : 8) | (powerInputViaUSB ? 16 : 0)
     }
 }
-
 // MARK: - Native Section View
 
 struct NativeSectionView<Content: View>: View {

@@ -110,6 +110,34 @@ class PowerMonitorService: ObservableObject {
     @Published var chargerInfo: ChargerInfo?
     @Published var powerTelemetry: PowerTelemetry?
     @Published var portInfo: PortInfo?
+    @Published var usbPorts: [USBPortPower] = []
+    /// True while the Mac's incoming power arrives through a USB-C port
+    /// (powered dock/display) rather than the power cable. Derived from the
+    /// MagSafe CC transport being inactive while external power is present.
+    @Published private(set) var powerInputViaUSB: Bool = false
+
+    /// Per-port controller state for provisional (pre-metering) USB rows.
+    private struct USBPortTrackerState {
+        var attach: Int = -1
+        var detach: Int = -1
+        var pendingSince: Date? = nil
+        /// System-power reading captured at the plug event. A provisional port's
+        /// wattage is derived as the excess of current system power over this
+        /// baseline — the device's draw sits inside the system meter the whole
+        /// time, it is simply not attributed to a port until the ~60 s metering
+        /// entry lands.
+        var baselineSystemPower: Double = 0
+    }
+    private var usbPortTrackers: [Int: USBPortTrackerState] = [:]
+    /// Exponential moving average of the system-power meter. The raw meter
+    /// carries workload noise and the USB-enumeration burst macOS runs on plug;
+    /// the provisional USB wattage is derived as a difference of this smoothed
+    /// signal, so a transient spike does not read as device watts.
+    private var systemPowerEMA: Double = 0
+    private let systemPowerEMAAlpha: Double = 0.12
+    /// How long a provisional row lives waiting for the metered entry. The
+    /// metering publication was measured at 59 s; 75 s leaves headroom.
+    private let usbNegotiationWindow: TimeInterval = 75
     @Published var energyHistory: [EnergyReading] = []
 
     @Published private(set) var currentPower: Double = 0
@@ -454,7 +482,20 @@ class PowerMonitorService: ObservableObject {
         let telemetry = readPowerTelemetry()
         let port = readPortInfo()
 
+        // Read the live system-power meter before the USB pass: a provisional
+        // (pre-metering) port row derives its wattage from this value. Smooth it
+        // first — the raw meter carries workload noise and the plug-enumeration
+        // burst, which would otherwise read as device watts.
         let smcSystem = smcReader.readFloat("PSTR") ?? 0
+        let sysNow = Double(smcSystem)
+        if systemPowerEMA == 0 {
+            systemPowerEMA = sysNow
+        } else {
+            systemPowerEMA = systemPowerEMAAlpha * sysNow + (1 - systemPowerEMAAlpha) * systemPowerEMA
+        }
+        let usbPorts = readUSBPortPower(systemPowerNow: systemPowerEMA)
+        let magSafeActive = readCCAttachedPorts(prefix: "Port-MagSafe").first != nil
+
         let smcWall = smcReader.readFloat("PDTR") ?? 0
         let smcBattery = smcReader.readFloat("SBAP") ?? 0
 
@@ -465,6 +506,14 @@ class PowerMonitorService: ObservableObject {
             self.chargerInfo = charger
             self.powerTelemetry = telemetry
             self.portInfo = port
+            self.usbPorts = usbPorts
+
+            // Input path: external power with the MagSafe transport inactive
+            // means it arrives through a USB-C port, not the power cable. The
+            // node's wattage stays `wallPower` — the original Wall figure, built
+            // from System + charging on this same tick — so input and System
+            // move in step for either path.
+            self.powerInputViaUSB = (battery?.isPluggedIn ?? false) && !magSafeActive
 
             let newSystemPower = Double(smcSystem)
             let newBatteryPower = Double(smcBattery)
@@ -829,6 +878,210 @@ class PowerMonitorService: ObservableObject {
         let activePortIndex = ports.firstIndex { $0.attachCount > 0 && $0.nPDOs > 0 }
 
         return PortInfo(ports: ports, activePortIndex: activePortIndex)
+    }
+
+    /// Live per-port USB-C delivery from `AppleSmartBattery` › `PowerOutDetails`
+    /// (same IORegistry service the battery/charger reads come from).
+    ///
+    /// Measured 2026-12-09: after a replug, a port is *absent* from
+    /// `PowerOutDetails` for up to ~60 s while the PD contract renegotiates —
+    /// but the per-port CC transport service (`IOPortTransportStateCC`,
+    /// `Active` flag) reflects the physical attach within seconds. So a row is
+    /// shown while the port is CC-active OR has a live entry: instant
+    /// disappearance on unplug, instant "negotiating…" row on replug.
+    private func readUSBPortPower(systemPowerNow: Double) -> [USBPortPower] {
+        guard let properties = getAppleSmartBatteryProperties(),
+              let entries = properties["PowerOutDetails"] as? [[String: Any]] else { return [] }
+
+        var result: [USBPortPower] = []
+        for (i, entry) in entries.enumerated() {
+            let wattsMW = (entry["Watts"] as? Int) ?? 0
+            let currentMA = (entry["Current"] as? Int) ?? 0
+            guard wattsMW > 50 || currentMA > 10 else { continue }
+
+            result.append(USBPortPower(
+                portIndex: entry["PortIndex"] as? Int ?? i + 1,
+                watts: Double(wattsMW) / 1000.0,
+                voltage: Double(entry["AdapterVoltage"] as? Int ?? 0) / 1000.0,
+                current: Double(currentMA) / 1000.0,
+                configuredCurrent: Double(entry["ConfiguredCurrent"] as? Int ?? 0) / 1000.0,
+                accumulatedEnergyWh: Double(entry["AccumulatedPower"] as? Int ?? 0) / 1000.0 / 3600.0
+            ))
+        }
+
+        // Provisional rows from the port controllers' attach/detach counters.
+        // Measured 2026-12-09: on a replug the AttachCount increments within
+        // the poll while the metered PowerOutDetails entry lands ~60 s later
+        // (59 s observed for a phone charging at 5 V, which forms no PD
+        // contract and so never lights the FET/PDst fields); on an unplug the
+        // DetachCount increments the same second the entry vanishes. So:
+        // Att↑ opens a pending row, Det↑ kills it immediately, the metered
+        // entry supersedes it, and a pending row expires after the metering
+        // window if nothing ever lands (an idle dock plug).
+        let now = Date()
+        let usbCPorts = observedUSBCPortNumbers()
+        var attached = readUSBPowerInPorts()
+        for event in readPortControllerAttachEvents()
+        where usbCPorts.isEmpty || usbCPorts.contains(event.port) {
+            var tracker = usbPortTrackers[event.port] ?? USBPortTrackerState()
+            if tracker.attach < 0 {
+                tracker.attach = event.attach
+                tracker.detach = event.detach
+            } else if event.attach > tracker.attach {
+                tracker.pendingSince = now
+                tracker.baselineSystemPower = systemPowerNow
+                tracker.attach = event.attach
+            } else if event.attach < tracker.attach || event.detach < tracker.detach {
+                tracker.pendingSince = nil   // controller re-initialised; don't trust it
+            }
+            if event.detach > tracker.detach {
+                tracker.pendingSince = nil   // unplugged: the row dies immediately
+                tracker.detach = event.detach
+            }
+            usbPortTrackers[event.port] = tracker
+            if tracker.pendingSince != nil {
+                attached.insert(event.port)
+            }
+        }
+
+        // Expire pending states once the metering window has passed, and let a
+        // live metered entry supersede any pending state for its port.
+        for port in result.map({ $0.portIndex }) {
+            usbPortTrackers[port]?.pendingSince = nil
+        }
+        for (port, tracker) in usbPortTrackers {
+            if let since = tracker.pendingSince, now.timeIntervalSince(since) > usbNegotiationWindow {
+                usbPortTrackers[port]?.pendingSince = nil
+            }
+        }
+
+        for portNumber in attached.sorted() where !result.contains(where: { $0.portIndex == portNumber }) {
+            // Derived wattage for a provisional row: the system meter is already
+            // carrying the device's draw, so the excess over the plug-event
+            // baseline is that draw. ~0 when the baseline already included it,
+            // or when nothing is drawing yet (idle dock) — the UI then shows "—".
+            let baseline = usbPortTrackers[portNumber]?.baselineSystemPower ?? systemPowerNow
+            let derived = max(0, systemPowerNow - baseline)
+            result.append(USBPortPower(
+                portIndex: portNumber,
+                watts: derived, voltage: 0, current: 0, configuredCurrent: 0, accumulatedEnergyWh: 0
+            ))
+        }
+
+        return result.sorted { $0.portIndex < $1.portIndex }
+    }
+
+    private struct USBControllerEvent {
+        let port: Int
+        let attach: Int
+        let detach: Int
+    }
+
+    /// Attach/detach counters per port controller. Controller index + 1 maps to
+    /// the physical port (validated by unplugging devices one at a time);
+    /// this machine carries a 4th controller for the MagSafe wall contract,
+    /// which callers must exclude via `observedUSBCPortNumbers()`.
+    private func readPortControllerAttachEvents() -> [USBControllerEvent] {
+        guard let properties = getAppleSmartBatteryProperties(),
+              let controllers = properties["PortControllerInfo"] as? [[String: Any]] else { return [] }
+
+        return controllers.enumerated().map { index, controller in
+            USBControllerEvent(
+                port: index + 1,
+                attach: controller["PortControllerAttachCount"] as? Int ?? 0,
+                detach: controller["PortControllerDetachCount"] as? Int ?? 0
+            )
+        }
+    }
+
+    /// Every built-in USB-C port number the registry exposes, active or not,
+    /// from the persistent `Port-USB-C@N` CC transport services. Caps
+    /// controller-derived ports so the MagSafe controller never becomes a
+    /// phantom "USB 4".
+    private func observedUSBCPortNumbers() -> Set<Int> {
+        var ports = Set<Int>()
+        var serviceIterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPortTransportStateCC"), &serviceIterator) == KERN_SUCCESS else {
+            return ports
+        }
+        defer { IOObjectRelease(serviceIterator) }
+
+        while true {
+            let service = IOIteratorNext(serviceIterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let dict = props?.takeRetainedValue() as? [String: Any],
+                  let description = dict["TransportDescription"] as? String,
+                  description.hasPrefix("Port-USB-C@"),
+                  let portNumber = dict["ParentBuiltInPortNumber"] as? Int else { continue }
+
+            ports.insert(portNumber)
+        }
+        return ports
+    }
+
+    /// Built-in USB-C ports currently *receiving* power (the Mac is the
+    /// sink): a powered dock or display feeding the Mac back. Per-port
+    /// `IOPortFeaturePowerIn` registry services carry an `Active` flag.
+    private func readUSBPowerInPorts() -> Set<Int> {
+        var ports = Set<Int>()
+        var serviceIterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPortFeaturePowerIn"), &serviceIterator) == KERN_SUCCESS else {
+            return ports
+        }
+        defer { IOObjectRelease(serviceIterator) }
+
+        while true {
+            let service = IOIteratorNext(serviceIterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let dict = props?.takeRetainedValue() as? [String: Any],
+                  let description = dict["Description"] as? String,
+                  description.hasPrefix("Port-USB-C@"),
+                  dict["Active"] as? Bool == true,
+                  let portNumber = dict["ParentBuiltInPortNumber"] as? Int else { continue }
+
+            ports.insert(portNumber)
+        }
+        return ports
+    }
+
+    /// Built-in ports with a CC (USB-C Configuration Channel) transport
+    /// attached, filtered by `TransportDescription` prefix — either
+    /// `Port-USB-C@N/CC` (a PD partner on a USB-C port) or `Port-MagSafe 3@1/CC`
+    /// (the power cable). One persistent service per port; `Active` flips with
+    /// the physical attach within seconds, unlike `PowerOutDetails`, which
+    /// only appears once a delivery contract is published.
+    private func readCCAttachedPorts(prefix: String = "Port-USB-C@") -> Set<Int> {
+        var ports = Set<Int>()
+        var serviceIterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPortTransportStateCC"), &serviceIterator) == KERN_SUCCESS else {
+            return ports
+        }
+        defer { IOObjectRelease(serviceIterator) }
+
+        while true {
+            let service = IOIteratorNext(serviceIterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let dict = props?.takeRetainedValue() as? [String: Any],
+                  let description = dict["TransportDescription"] as? String,
+                  description.hasPrefix(prefix),
+                  dict["Active"] as? Bool == true,
+                  let portNumber = dict["ParentBuiltInPortNumber"] as? Int else { continue }
+
+            ports.insert(portNumber)
+        }
+        return ports
     }
 
     private func getAppleSmartBatteryProperties() -> [String: Any]? {
