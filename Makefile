@@ -27,17 +27,18 @@ GH_REPO ?= $(shell gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/nu
 
 # Code signing.
 #
-# These defaults are the maintainer's own Apple Development certificate, which
-# exists in exactly one keychain. Everyone else - forks, CI, a fresh clone - can
-# build without editing this file:
+# Ad-hoc by DEFAULT (audit F02): the old defaults here were the upstream maintainer's
+# Apple Development certificate, which exists in exactly one keychain — a bare `make build`
+# on any other machine failed with "No certificate for team ... Error 65". Everyone builds
+# without editing this file; pass your own identity when you want a real signature:
 #
-#   make build SIGN_IDENTITY=      # ad-hoc sign, no team (this is what CI uses)
+#   make build                                  # ad-hoc sign, no team (what CI runs)
 #   make build SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" TEAM_ID=TEAMID
 #
 # project.yml already defaults to ad-hoc signing; these flags override it only
 # when you pass an identity.
-TEAM_ID ?= W9C2P3N7Q2
-SIGN_IDENTITY ?= Apple Development: zxzimeng@gmail.com (4F7GA4MB42)
+TEAM_ID ?=
+SIGN_IDENTITY ?=
 
 ifeq ($(strip $(SIGN_IDENTITY)),)
 	SIGN_FLAGS = CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" CODE_SIGN_IDENTITY="-"
