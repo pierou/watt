@@ -6,7 +6,7 @@ struct SystemMetricsSection: View {
     @ObservedObject var metricsService: SystemMetricsService
 
     var body: some View {
-        NativeSectionView(title: metricsService.metrics.chip.name + " (cores: \(metricsService.metrics.chip.eCoreCount)E+\(metricsService.metrics.chip.pCoreCount)P+\(metricsService.metrics.chip.gpuCoreCount)GPU)") {
+        NativeSectionView(id: "system", title: metricsService.metrics.chip.name + " (cores: \(metricsService.metrics.chip.eCoreCount)E+\(metricsService.metrics.chip.pCoreCount)P+\(metricsService.metrics.chip.gpuCoreCount)GPU)") {
             VStack(spacing: 6) {
                 // E-CPU and P-CPU side by side
                 HStack(spacing: 6) {

@@ -184,7 +184,7 @@ struct BatterySection: View {
     @ObservedObject var powerMonitor: PowerMonitorService
 
     var body: some View {
-        NativeSectionView(title: "Battery") {
+        NativeSectionView(id: "battery", title: "Battery") {
             if let battery = powerMonitor.batteryInfo {
                 HStack(alignment: .top, spacing: 8) {
                     BatteryIconView(
@@ -399,7 +399,7 @@ struct PowerFlowSection: View {
     private var systemPowerNet: Double { max(0, systemPower - totalUSBPower + foldedUSBWatts) }
 
     var body: some View {
-        NativeSectionView(title: "Power Flow") {
+        NativeSectionView(id: "powerFlow", title: "Power Flow") {
             HStack(alignment: .center, spacing: 6) {
                 if isPluggedIn {
                     VStack(spacing: 4) {
@@ -511,26 +511,49 @@ struct PowerFlowSection: View {
 
 struct NativeSectionView<Content: View>: View {
     let title: String?
+    let sectionID: String
     @ViewBuilder let content: Content
+    @State private var isCollapsed: Bool
 
-    init(title: String? = nil, @ViewBuilder content: () -> Content) {
+    init(id: String? = nil, title: String? = nil, @ViewBuilder content: () -> Content) {
+        let key = id ?? title ?? "section"
+        self.sectionID = key
         self.title = title
         self.content = content()
+        _isCollapsed = State(initialValue: UserDefaults.standard.bool(forKey: "com.watt.collapsedSection.\(key)"))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let title = title {
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                Button(action: toggleCollapsed) {
+                    HStack(spacing: 4) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .frame(width: 8)
+                        Text(title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
                     .padding(.leading, 2)
+                }
+                .buttonStyle(.plain)
+                .help(isCollapsed ? "Expand \(title)" : "Collapse \(title)")
             }
-            content
-                .padding(8)
-                .frame(maxWidth: .infinity)
-                .glassCard(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if !isCollapsed {
+                content
+                    .padding(8)
+                    .frame(maxWidth: .infinity)
+                    .glassCard(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
         }
+    }
+
+    private func toggleCollapsed() {
+        withAnimation(.easeInOut(duration: 0.2)) { isCollapsed.toggle() }
+        UserDefaults.standard.set(isCollapsed, forKey: "com.watt.collapsedSection.\(sectionID)")
     }
 }
 
@@ -593,7 +616,7 @@ struct HistorySection: View {
     @ObservedObject var powerMonitor: PowerMonitorService
 
     var body: some View {
-        NativeSectionView(title: "Statistics") {
+        NativeSectionView(id: "statistics", title: "Statistics") {
             VStack(spacing: 8) {
                 PowerGraph(readings: powerMonitor.energyHistory)
                     .frame(height: 32)
@@ -660,10 +683,14 @@ struct StatColumn: View {
 struct PowerGraph: View {
     let readings: [EnergyReading]
 
-    private var powerValues: [Double] { readings.map { $0.power } }
-    private var maxP: Double { max(powerValues.max() ?? 1, 1) }
-    private var minP: Double { max(0, (powerValues.min() ?? 0) * 0.8) }
-    private var range: Double { max(maxP - minP, 0.1) }
+    /// Fixed Y axis, 0…150 W, values clamped to the top. The old axis rescaled
+    /// to the visible window's own min/max every tick, so the same load looked
+    /// identical at every scale — a fixed axis makes the line's height mean
+    /// the same thing across time. 150 W covers the observed full range
+    /// (idle ~12 W up to the 140 W adapter's ceiling).
+    static let axisMaxW: Double = 150
+
+    private var powerValues: [Double] { readings.map { min(max($0.power, 0), Self.axisMaxW) } }
 
     var body: some View {
         GeometryReader { geo in
@@ -676,7 +703,7 @@ struct PowerGraph: View {
                 fillPath.move(to: CGPoint(x: 0, y: size.height))
                 for (i, power) in powerValues.enumerated() {
                     let x = CGFloat(i) * step
-                    let y = size.height * (1 - CGFloat((power - minP) / range))
+                    let y = size.height * (1 - CGFloat(power / Self.axisMaxW))
                     fillPath.addLine(to: CGPoint(x: x, y: y))
                 }
                 fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
@@ -685,7 +712,7 @@ struct PowerGraph: View {
                 var strokePath = Path()
                 for (i, power) in powerValues.enumerated() {
                     let x = CGFloat(i) * step
-                    let y = size.height * (1 - CGFloat((power - minP) / range))
+                    let y = size.height * (1 - CGFloat(power / Self.axisMaxW))
                     if i == 0 { strokePath.move(to: CGPoint(x: x, y: y)) }
                     else { strokePath.addLine(to: CGPoint(x: x, y: y)) }
                 }
@@ -704,7 +731,34 @@ struct PowerGraph: View {
                     with: .color(.accentColor),
                     style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
                 )
+
+                // Y-axis graduations every 50 W: faint dashed rules with a tiny
+                // value, so the fixed 0…150 W scale is readable at a glance.
+                for v in stride(from: 50.0, through: Self.axisMaxW - 1, by: 50.0) {
+                    let y = size.height * (1 - CGFloat(v / Self.axisMaxW))
+                    var rule = Path()
+                    rule.move(to: CGPoint(x: 0, y: y))
+                    rule.addLine(to: CGPoint(x: size.width, y: y))
+                    context.stroke(
+                        rule,
+                        with: .color(.primary.opacity(0.10)),
+                        style: StrokeStyle(lineWidth: 0.5, dash: [2, 3])
+                    )
+                    let label = context.resolve(
+                        Text("\(Int(v))")
+                            .font(.system(size: 7, weight: .medium))
+                            .foregroundColor(.secondary)
+                    )
+                    context.draw(label, at: CGPoint(x: 9, y: y - 4), anchor: .center)
+                }
             }
+        }
+        .overlay(alignment: .topTrailing) {
+            // The axis is fixed, so the scale deserves a hint.
+            Text("0–\(Int(Self.axisMaxW)) W")
+                .font(.system(size: 8, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .padding(.trailing, 2)
         }
     }
 }

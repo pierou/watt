@@ -622,7 +622,10 @@ class PowerMonitorService: ObservableObject {
 
         let reading = EnergyReading(timestamp: now, power: currentPower)
         energyHistory.append(reading)
-        if energyHistory.count > 30 {
+        // 120 samples: ~2 min of history with the panel open (1 s ticks) up to
+        // ~6 min closed (3 s ticks). Was 30 — a 30–90 s window, too short to
+        // see anything but the last few actions.
+        if energyHistory.count > 120 {
             energyHistory.removeFirst()
         }
 

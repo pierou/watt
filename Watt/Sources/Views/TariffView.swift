@@ -11,7 +11,7 @@ struct RateSection: View {
         let tariff = powerMonitor.tariff
         let offPeak = tariff.isOffPeak()
 
-        NativeSectionView(title: "Tariff") {
+        NativeSectionView(id: "tariff", title: "Tariff") {
             VStack(spacing: 5) {
                 HStack(spacing: 6) {
                     Image(systemName: offPeak ? "moon.stars.fill" : "sun.max.fill")
