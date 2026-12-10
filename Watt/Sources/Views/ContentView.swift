@@ -83,8 +83,14 @@ struct ContentView: View {
 
     /// The whole-panel backing: the standard legible menu material (as native menus use),
     /// so text stays readable. Liquid Glass is reserved for the cards and control chips.
+    ///
+    /// `state: .active` on purpose, not the representable's default
+    /// `.followsWindowActiveState`: when the panel loses key focus (another app clicked,
+    /// menu-bar dropdown dismissed), AppKit drops the material to its inactive appearance —
+    /// a flat, near-opaque fill. Pinning the active state keeps the blur alive while the
+    /// user works elsewhere, which is the whole point of a floating panel.
     private var panelBackground: some View {
-        VisualEffectView(material: .menu, blendingMode: .behindWindow)
+        VisualEffectView(material: .menu, blendingMode: .behindWindow, state: .active)
     }
 
     private var mainPanel: some View {
