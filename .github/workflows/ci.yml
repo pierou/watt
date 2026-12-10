@@ -10,7 +10,10 @@ on:
 jobs:
   build:
     name: Build from a clean clone (ad-hoc signed)
-    runs-on: macos-14
+    # macos-14 images were retired on GitHub-hosted runners (2026-12): every run died in ~2 s
+    # with "The configuration 'macos-14-arm64-us-default' is not supported". Pinned explicitly,
+    # not `latest`, so the toolchain printed in the job log means something.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
