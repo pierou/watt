@@ -97,6 +97,12 @@ private class SMCReader {
     }
 }
 
+/// Main-actor by construction (audit F06/F26): every timer, notification and completion
+/// handler hops here, and all mutable state lives on this actor. The polling timer runs on
+/// the main runloop — with the single-per-tick IORegistry read (F12) the per-tick cost is
+/// milliseconds, and one thread removes the entire class of encode-during-mutation races
+/// the old `com.watt.save` queue and `timerQueue` polling created.
+@MainActor
 class PowerMonitorService: ObservableObject {
     @Published var batteryInfo: BatteryInfo?
     @Published var chargerInfo: ChargerInfo?
@@ -201,8 +207,7 @@ class PowerMonitorService: ObservableObject {
     private var lastWallReading: Double = 0
     private let smcReader = SMCReader()
     private var isAppVisible: Bool = false
-    private let timerQueue = DispatchQueue(label: "com.watt.powermonitor", qos: .utility)
-    private var saveTimer: DispatchSourceTimer?
+    private var saveTimer: Timer?
 
     private enum Keys {
         static let lifetimeEnergy = "com.watt.lifetimeEnergy"
@@ -244,22 +249,22 @@ class PowerMonitorService: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.handleWake()
+            Task { @MainActor in self?.handleWake() }
         }
 
-        // The last save happens here: `deinit` of a main-actor object cannot call back
-        // into main-isolated state, and a 60 s save window is too long to lose a day to.
+        // The last save happens here: `deinit` cannot lean on a periodic save having run,
+        // and a 60 s save window is too long to lose a day to.
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.saveLifetimeStats()
+            Task { @MainActor in self?.saveLifetimeStats() }
         }
     }
 
-    deinit {
-        stopMonitoring()
-        saveTimer?.cancel()
-    }
+    // No deinit cleanup: under Swift 6 the deinit of a main-actor class is nonisolated and
+    // may not touch the timers. It does not need to — both timer types fire into
+    // `[weak self]` hops, so a deallocated service simply stops updating anything, and the
+    // process teardown (willTerminate save + exit) reclaims the rest.
 
     private func handleWake() {
         ledger.resync(at: Date())
@@ -284,14 +289,16 @@ class PowerMonitorService: ObservableObject {
 
     private func restartTimerWithCurrentInterval() {
         timer?.cancel()
-        timer = DispatchSource.makeTimerSource(queue: timerQueue)
+        // Main queue, not a utility queue (F06): the handler below is main-isolated, and
+        // one thread is the point of the @MainActor migration.
+        timer = DispatchSource.makeTimerSource(queue: .main)
 
         let interval: DispatchTimeInterval = isAppVisible ? .seconds(1) : .seconds(3)
         let leeway: DispatchTimeInterval = isAppVisible ? .milliseconds(100) : .milliseconds(500)
 
         timer?.schedule(deadline: .now(), repeating: interval, leeway: leeway)
         timer?.setEventHandler { [weak self] in
-            self?.updateAllReadings()
+            Task { @MainActor in self?.updateAllReadings() }
         }
         timer?.resume()
     }
@@ -400,62 +407,48 @@ class PowerMonitorService: ObservableObject {
     /// set — the away interval is never billed, and unpausing does not charge it
     /// retroactively (N02). The Today row shows the cost accrued before the pause, frozen.
     func setNotPayingWall(_ on: Bool) {
-        DispatchQueue.main.async {
-            self.notPayingWall = on
-        }
+        notPayingWall = on
     }
 
     func setElectricityCost(_ cost: Double) {
-        DispatchQueue.main.async {
-            self.tariff.peakRate = cost
-            self.autoFindElectricityCost = false
-            self.saveLifetimeStats()
-        }
+        tariff.peakRate = cost
+        autoFindElectricityCost = false
+        saveLifetimeStats()
     }
 
     /// Applies an edited tariff. Off-peak energy already metered keeps being priced at the
     /// stored off-peak total, so switching modes never rewrites history silently.
     func setTariff(_ tariff: Tariff) {
-        DispatchQueue.main.async {
-            self.tariff = tariff
-            self.autoFindElectricityCost = false
-            self.saveLifetimeStats()
-        }
+        self.tariff = tariff
+        autoFindElectricityCost = false
+        saveLifetimeStats()
     }
 
     func setCurrency(_ currency: Currency) {
-        DispatchQueue.main.async {
-            self.currency = currency
-            self.saveLifetimeStats()
-        }
+        self.currency = currency
+        saveLifetimeStats()
     }
 
     func setAutoFindCost(_ enabled: Bool) {
-        DispatchQueue.main.async {
-            self.autoFindElectricityCost = enabled
-            self.saveLifetimeStats()
-            if enabled { self.fetchElectricityCost() }
-        }
+        autoFindElectricityCost = enabled
+        saveLifetimeStats()
+        if enabled { fetchElectricityCost() }
     }
 
     func setZipCode(_ zip: String) {
-        DispatchQueue.main.async {
-            self.zipCode = zip
-            if let state = self.getStateFromZipCode(zip) {
-                self.tariff.peakRate = self.getStateElectricityRate(state: state)
-                self.autoFindElectricityCost = false
-            }
-            self.saveLifetimeStats()
+        zipCode = zip
+        if let state = getStateFromZipCode(zip) {
+            tariff.peakRate = getStateElectricityRate(state: state)
+            autoFindElectricityCost = false
         }
+        saveLifetimeStats()
     }
 
     func resetAllStatistics() {
-        DispatchQueue.main.async {
-            self.ledger = EnergyLedger()
-            self.lifetimeSessionCount = 0
-            self.energyHistory = []
-            self.saveLifetimeStats()
-        }
+        ledger = EnergyLedger()
+        lifetimeSessionCount = 0
+        energyHistory = []
+        saveLifetimeStats()
     }
 
     /// US ZIP-prefix → state heuristic. Valid ONLY for US ZIPs: a French "69100" matches
@@ -503,7 +496,7 @@ class PowerMonitorService: ObservableObject {
                   (json["country_code"] as? String) == "US",
                   let region = json["region_code"] as? String else { return }
             let rate = self?.getStateElectricityRate(state: region) ?? 0.12
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 self?.tariff.peakRate = rate
                 self?.saveLifetimeStats()
             }
@@ -512,8 +505,9 @@ class PowerMonitorService: ObservableObject {
 
     /// Hardcoded US state averages, inherited from upstream — undated and unsourced (audit
     /// F09). Kept because the ZIP entry path needs them; do not extend to other countries
-    /// without a real, dated tariff source.
-    private func getStateElectricityRate(state: String) -> Double {
+    /// without a real, dated tariff source. `nonisolated`: a pure lookup, called from the
+    /// auto-detect completion handler off the main actor.
+    nonisolated private func getStateElectricityRate(state: String) -> Double {
         switch state {
         case "HI": return 0.33
         case "AK": return 0.22
@@ -539,13 +533,13 @@ class PowerMonitorService: ObservableObject {
     }
 
     private func startPeriodicSave() {
-        let queue = DispatchQueue(label: "com.watt.save", qos: .utility)
-        saveTimer = DispatchSource.makeTimerSource(queue: queue)
-        saveTimer?.schedule(deadline: .now() + 60, repeating: .seconds(60), leeway: .seconds(10))
-        saveTimer?.setEventHandler { [weak self] in
-            self?.saveLifetimeStats()
+        // F06: the save used to run on a background `com.watt.save` queue that read state
+        // main was mutating — encoding an array during mutation is a crash class. Saving on
+        // main costs nothing measurable: a dozen UserDefaults writes and a ≤90-record
+        // JSON encode, once a minute.
+        saveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.saveLifetimeStats() }
         }
-        saveTimer?.resume()
     }
 
     private func updateAllReadings() {
@@ -569,83 +563,81 @@ class PowerMonitorService: ObservableObject {
         } else {
             systemPowerEMA = systemPowerEMAAlpha * sysNow + (1 - systemPowerEMAAlpha) * systemPowerEMA
         }
-        let usbPorts = readUSBPortPower(properties: batteryProperties, systemPowerNow: systemPowerEMA)
+        let usbPortReadings = readUSBPortPower(properties: batteryProperties, systemPowerNow: systemPowerEMA)
         let magSafeActive = readCCAttachedPorts(prefix: "Port-MagSafe").first != nil
 
         let smcWall = smcReader.readFloat("PDTR") ?? 0
         let smcBattery = smcReader.readFloat("SBAP") ?? 0
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+        // No main-actor hop: this whole function has been main-isolated since the F06
+        // migration — the old DispatchQueue.main.async wrapper is gone with timerQueue.
+        batteryInfo = battery
+        chargerInfo = charger
+        powerTelemetry = telemetry
+        portInfo = port
+        usbPorts = usbPortReadings
 
-            self.batteryInfo = battery
-            self.chargerInfo = charger
-            self.powerTelemetry = telemetry
-            self.portInfo = port
-            self.usbPorts = usbPorts
+        // Input path: external power with the MagSafe transport inactive
+        // means it arrives through a USB-C port, not the power cable. The
+        // node's wattage stays `wallPower` — the original Wall figure, built
+        // from System + charging on this same tick — so input and System
+        // move in step for either path.
+        powerInputViaUSB = (battery?.isPluggedIn ?? false) && !magSafeActive
 
-            // Input path: external power with the MagSafe transport inactive
-            // means it arrives through a USB-C port, not the power cable. The
-            // node's wattage stays `wallPower` — the original Wall figure, built
-            // from System + charging on this same tick — so input and System
-            // move in step for either path.
-            self.powerInputViaUSB = (battery?.isPluggedIn ?? false) && !magSafeActive
-
-            let newSystemPower = Double(smcSystem)
-            let newBatteryPower = Double(smcBattery)
-            if abs(newSystemPower - self.systemPower) > self.powerChangeThreshold {
-                self.systemPower = newSystemPower
-            }
-            if abs(newBatteryPower - self.batteryPower) > self.powerChangeThreshold {
-                self.batteryPower = newBatteryPower
-            }
-
-            // Charge power (W, positive = charging): IORegistry gauge V × I primary
-            // (amperage negative = discharging, positive = charging), SMC SBAP fallback —
-            // the same pair updateBatteryRate() uses. SBAP alone missed charging power.
-            let chargingW: Double
-            if let b = battery, b.voltage > 0, abs(b.amperage) > 0.5 {
-                chargingW = b.voltage * b.amperage / 1000.0
-            } else {
-                chargingW = -newBatteryPower
-            }
-
-            // What the wall delivers: system draw plus battery charging/discharging.
-            // On battery the wall delivers nothing (its energy was counted when charged).
-            var newWallPower: Double
-            if battery?.isPluggedIn == true {
-                newWallPower = max(0, self.systemPower + chargingW)
-            } else {
-                newWallPower = 0
-            }
-
-            if newWallPower <= 0 && smcWall > 0 && battery?.isPluggedIn == true {
-                newWallPower = Double(smcWall)
-            }
-
-            if abs(newWallPower - self.wallPower) > self.powerChangeThreshold {
-                self.wallPower = newWallPower
-            }
-
-            var newCurrentPower: Double = 0
-            if self.systemPower > 0 {
-                newCurrentPower = self.systemPower
-            } else if let telemetry = telemetry, telemetry.systemPower > 0 {
-                newCurrentPower = telemetry.systemPower
-            } else if self.batteryPower > 0 {
-                newCurrentPower = self.batteryPower
-            } else if let telemetry = telemetry, telemetry.batteryPower > 0 {
-                newCurrentPower = telemetry.batteryPower
-            } else if let battery = battery, battery.powerUsage > 0 {
-                newCurrentPower = battery.powerUsage
-            }
-
-            if abs(newCurrentPower - self.currentPower) > self.powerChangeThreshold {
-                self.currentPower = newCurrentPower
-            }
-
-            self.updateEnergyTracking()
+        let newSystemPower = Double(smcSystem)
+        let newBatteryPower = Double(smcBattery)
+        if abs(newSystemPower - systemPower) > powerChangeThreshold {
+            systemPower = newSystemPower
         }
+        if abs(newBatteryPower - batteryPower) > powerChangeThreshold {
+            batteryPower = newBatteryPower
+        }
+
+        // Charge power (W, positive = charging): IORegistry gauge V × I primary
+        // (amperage negative = discharging, positive = charging), SMC SBAP fallback —
+        // the same pair updateBatteryRate() uses. SBAP alone missed charging power.
+        let chargingW: Double
+        if let b = battery, b.voltage > 0, abs(b.amperage) > 0.5 {
+            chargingW = b.voltage * b.amperage / 1000.0
+        } else {
+            chargingW = -newBatteryPower
+        }
+
+        // What the wall delivers: system draw plus battery charging/discharging.
+        // On battery the wall delivers nothing (its energy was counted when charged).
+        var newWallPower: Double
+        if battery?.isPluggedIn == true {
+            newWallPower = max(0, systemPower + chargingW)
+        } else {
+            newWallPower = 0
+        }
+
+        if newWallPower <= 0 && smcWall > 0 && battery?.isPluggedIn == true {
+            newWallPower = Double(smcWall)
+        }
+
+        if abs(newWallPower - wallPower) > powerChangeThreshold {
+            wallPower = newWallPower
+        }
+
+        var newCurrentPower: Double = 0
+        if systemPower > 0 {
+            newCurrentPower = systemPower
+        } else if let telemetry = telemetry, telemetry.systemPower > 0 {
+            newCurrentPower = telemetry.systemPower
+        } else if batteryPower > 0 {
+            newCurrentPower = batteryPower
+        } else if let telemetry = telemetry, telemetry.batteryPower > 0 {
+            newCurrentPower = telemetry.batteryPower
+        } else if let battery = battery, battery.powerUsage > 0 {
+            newCurrentPower = battery.powerUsage
+        }
+
+        if abs(newCurrentPower - currentPower) > powerChangeThreshold {
+            currentPower = newCurrentPower
+        }
+
+        updateEnergyTracking()
     }
 
     private func updateEnergyTracking() {

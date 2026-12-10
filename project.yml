@@ -3,6 +3,8 @@ options:
   bundleIdPrefix: com.watt
   deploymentTarget:
     macOS: "13.0"
+  # Minimum project-format version, kept conservative on purpose — NOT a claim about the
+  # toolchain this repo is built with (audit F15). Built and tested with Xcode 27.x.
   xcodeVersion: "15.0"
   generateEmptyDirectories: true
   groupSortPosition: top
@@ -12,7 +14,9 @@ settings:
     PRODUCT_NAME: Watt
     MARKETING_VERSION: 1.6.0
     CURRENT_PROJECT_VERSION: 1
-    SWIFT_VERSION: "5.9"
+    # Swift 6 language mode = strict concurrency checking on (audit F26). The services are
+    # @MainActor by construction; the mode exists so the next race is a compile error.
+    SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "13.0"
     CODE_SIGN_STYLE: Automatic
     ENABLE_HARDENED_RUNTIME: YES
@@ -85,7 +89,7 @@ targets:
       base:
         PRODUCT_NAME: WattTests
         PRODUCT_BUNDLE_IDENTIFIER: com.watt.WattTests
-        SWIFT_VERSION: "5.9"
+        SWIFT_VERSION: "6.0"
         GENERATE_INFOPLIST_FILE: YES
         BUNDLE_LOADER: $(TEST_HOST)
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Watt.app/Contents/MacOS/Watt

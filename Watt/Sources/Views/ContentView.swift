@@ -687,8 +687,9 @@ struct PowerGraph: View {
     /// to the visible window's own min/max every tick, so the same load looked
     /// identical at every scale — a fixed axis makes the line's height mean
     /// the same thing across time. 150 W covers the observed full range
-    /// (idle ~12 W up to the 140 W adapter's ceiling).
-    static let axisMaxW: Double = 150
+    /// (idle ~12 W up to the 140 W adapter's ceiling). `nonisolated` because the Canvas
+    /// draw closure reads it off the view's actor context (Swift 6 warning otherwise).
+    nonisolated static let axisMaxW: Double = 150
 
     private var powerValues: [Double] { readings.map { min(max($0.power, 0), Self.axisMaxW) } }
 

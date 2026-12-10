@@ -22,7 +22,7 @@ struct WattApp: App {
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { _ in
-            WattWindows.isClosingForQuit = true
+            Task { @MainActor in WattWindows.isClosingForQuit = true }
         }
     }
 
@@ -83,10 +83,12 @@ private struct PanelWindowRoot: View {
             .onAppear { PanelVisibilityTracker.shared.appear(powerMonitor, systemMetrics) }
             .onDisappear { PanelVisibilityTracker.shared.disappear(powerMonitor, systemMetrics) }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
-                guard !WattWindows.isClosingForQuit,
-                      let window = note.object as? NSWindow,
-                      window.identifier?.rawValue == WattSettings.windowIdentifier else { return }
-                pinnedPanel = false
+                Task { @MainActor in
+                    guard !WattWindows.isClosingForQuit,
+                          let window = note.object as? NSWindow,
+                          window.identifier?.rawValue == WattSettings.windowIdentifier else { return }
+                    pinnedPanel = false
+                }
             }
     }
 }
@@ -96,7 +98,7 @@ private struct PanelWindowRoot: View {
 private struct WindowConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
-        DispatchQueue.main.async {
+        Task { @MainActor in
             guard let window = view.window else { return }
             window.identifier = NSUserInterfaceItemIdentifier(WattSettings.windowIdentifier)
             window.level = .floating
@@ -155,26 +157,27 @@ struct PinnedNoticeView: View {
 
 enum WattWindows {
     /// True while the app is tearing down, so a window closing on quit is not mistaken
-    /// for the user unpinning the panel.
-    static var isClosingForQuit = false
+    /// for the user unpinning the panel. Main-actor state (Swift 6 rejects mutable
+    /// globals); every reader and writer is on main anyway.
+    @MainActor static var isClosingForQuit = false
 
     /// Brings the pinned panel on screen and makes it key.
-    static func focusPanel(_ openWindow: OpenWindowAction) {
+    @MainActor static func focusPanel(_ openWindow: OpenWindowAction) {
         openWindow(id: WattWindowID.panel)
         NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
+        Task { @MainActor in
             if let window = panelWindow() {
                 window.makeKeyAndOrderFront(nil)
             }
         }
     }
 
-    static func panelWindow() -> NSWindow? {
+    @MainActor static func panelWindow() -> NSWindow? {
         NSApp.windows.first { $0.identifier?.rawValue == WattSettings.windowIdentifier }
     }
 
     /// Closes the floating panel. `dismissWindow` needs macOS 14, this does not.
-    static func closePanel() {
+    @MainActor static func closePanel() {
         panelWindow()?.close()
     }
 }
@@ -183,6 +186,7 @@ enum WattWindows {
 
 /// Counts how many panels (menu bar dropdown, floating window) are on screen, so sampling
 /// keeps its fast interval while any one of them is visible.
+@MainActor
 final class PanelVisibilityTracker {
     static let shared = PanelVisibilityTracker()
 

@@ -10,14 +10,14 @@ struct PowerTelemetry {
 }
 
 struct EnergyReading: Identifiable {
-    private static var counter: Int = 0
-    let id: Int
+    // UUID, not a shared counter: a mutable `static var` is global mutable state, which
+    // Swift 6's concurrency model rejects outright (and which only ever worked because
+    // the service that creates readings is main-only anyway).
+    let id = UUID()
     let timestamp: Date
     let power: Double
 
     init(timestamp: Date, power: Double) {
-        EnergyReading.counter += 1
-        self.id = EnergyReading.counter
         self.timestamp = timestamp
         self.power = power
     }

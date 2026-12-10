@@ -3,6 +3,10 @@ import IOKit
 import Darwin
 import Combine
 
+/// Main-actor by construction (audit F06/F26): all timers are scheduled from main (they
+/// always were in practice — init and setAppVisible come from the UI), and the state they
+/// mutate now lives on this actor instead of being hopped to main by hand per call.
+@MainActor
 class SystemMetricsService: ObservableObject {
     @Published var metrics: SystemMetrics = SystemMetrics()
     @Published var isReady: Bool = false
@@ -30,31 +34,39 @@ class SystemMetricsService: ObservableObject {
         powerMetricsDaemon.isInstalled ? powerMetricsDaemon.startReading() : powerMetricsDaemon.install()
     }
 
-    deinit {
-        memoryTimer?.invalidate()
-        cpuTimer?.invalidate()
-    }
+    // No deinit cleanup: the deinit of a main-actor class is nonisolated under Swift 6 and
+    // may not touch the timers (non-Sendable from there). It does not need to — both fire
+    // into `[weak self]` hops, so a deallocated service simply stops updating anything.
 
     private func setupPowerMetricsBinding() {
         powerMetricsDaemon.$isInstalled.removeDuplicates().receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.isReady = $0 }.store(in: &cancellables)
+            .sink { [weak self] installed in
+                Task { @MainActor in self?.isReady = installed }
+            }.store(in: &cancellables)
 
         // GPU/ANE usage still come from the powermetrics feed. CPU usage is measured from
         // kernel tick deltas in sampleCpuUsage() — see the CPU section below.
         powerMetricsDaemon.$gpuUsage
             .throttle(for: .seconds(2), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] g in self?.metrics.gpu.usage = g }.store(in: &cancellables)
+            .sink { [weak self] g in
+                Task { @MainActor in self?.metrics.gpu.usage = g }
+            }.store(in: &cancellables)
 
         powerMetricsDaemon.$aneUsage
             .throttle(for: .seconds(2), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] a in self?.metrics.ane.usage = a }.store(in: &cancellables)
+            .sink { [weak self] a in
+                Task { @MainActor in self?.metrics.ane.usage = a }
+            }.store(in: &cancellables)
 
         Publishers.CombineLatest4(powerMetricsDaemon.$cpuPower, powerMetricsDaemon.$gpuPower,
                                    powerMetricsDaemon.$anePower, powerMetricsDaemon.$packagePower)
             .throttle(for: .seconds(2), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self] cpu, gpu, ane, pkg in
-                self?.metrics.cpuPower = cpu; self?.metrics.gpuPower = gpu
-                self?.metrics.anePower = ane; self?.metrics.packagePower = pkg
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    self.metrics.cpuPower = cpu; self.metrics.gpuPower = gpu
+                    self.metrics.anePower = ane; self.metrics.packagePower = pkg
+                }
             }.store(in: &cancellables)
     }
 
@@ -83,10 +95,9 @@ class SystemMetricsService: ObservableObject {
         }
 
         let gpuCores = getGPUCoreCount()
-        DispatchQueue.main.async {
-            self.metrics.chip = ChipInfo(name: chipName, eCoreCount: eCores, pCoreCount: pCores, gpuCoreCount: gpuCores)
-            (self.metrics.eCPU.coreCount, self.metrics.pCPU.coreCount, self.metrics.gpu.coreCount) = (eCores, pCores, gpuCores)
-        }
+        // Direct assignment: init runs on main, and the class is main-isolated (F06).
+        metrics.chip = ChipInfo(name: chipName, eCoreCount: eCores, pCoreCount: pCores, gpuCoreCount: gpuCores)
+        (metrics.eCPU.coreCount, metrics.pCPU.coreCount, metrics.gpu.coreCount) = (eCores, pCores, gpuCores)
     }
 
     private func getGPUCoreCount() -> Int {
@@ -133,7 +144,7 @@ class SystemMetricsService: ObservableObject {
         cpuTimer?.invalidate()
         let (interval, tolerance) = isAppVisible ? (1.0, 0.1) : (2.0, 0.5)
         cpuTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.sampleCpuUsage()
+            Task { @MainActor in self?.sampleCpuUsage() }
         }
         cpuTimer?.tolerance = tolerance
     }
@@ -206,17 +217,17 @@ class SystemMetricsService: ObservableObject {
         // If the core-type map is unavailable, show overall usage rather than blank tiles.
         let eUsage = eCount > 0 ? eSum / Double(eCount) : overall
         let pUsage = pCount > 0 ? pSum / Double(pCount) : overall
-        DispatchQueue.main.async {
-            self.metrics.eCPU.usage = min(max(eUsage, 0), 100)
-            self.metrics.pCPU.usage = min(max(pUsage, 0), 100)
-            self.objectWillChange.send()
-        }
+        metrics.eCPU.usage = min(max(eUsage, 0), 100)
+        metrics.pCPU.usage = min(max(pUsage, 0), 100)
+        objectWillChange.send()
     }
 
     private func restartMemoryTimer() {
         memoryTimer?.invalidate()
         let (interval, tolerance) = isAppVisible ? (2.0, 0.5) : (5.0, 1.0)
-        memoryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.readMemoryInfo() }
+        memoryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.readMemoryInfo() }
+        }
         memoryTimer?.tolerance = tolerance
     }
 
@@ -238,15 +249,20 @@ class SystemMetricsService: ObservableObject {
         }
 
         if result == KERN_SUCCESS {
-            let pageSize = UInt64(vm_kernel_page_size)
+            // host_page_size, not the exported `vm_kernel_page_size` variable: the latter is
+            // shared mutable state from Swift 6's point of view and refuses to be read here.
+            var rawPageSize: vm_size_t = 0
+            if host_page_size(hostPort, &rawPageSize) == KERN_SUCCESS {
+                let pageSize = UInt64(rawPageSize)
 
-            let free = UInt64(vmStats.free_count) * pageSize
-            let inactive = UInt64(vmStats.inactive_count) * pageSize
-            let available = free + inactive
+                let free = UInt64(vmStats.free_count) * pageSize
+                let inactive = UInt64(vmStats.inactive_count) * pageSize
+                let available = free + inactive
 
-            memMetrics.used = totalMem - available
+                memMetrics.used = totalMem - available
 
-            memMetrics.pressure = Double(memMetrics.used) / Double(totalMem) * 100
+                memMetrics.pressure = Double(memMetrics.used) / Double(totalMem) * 100
+            }
         }
 
         var swapUsage = xsw_usage()
@@ -256,9 +272,7 @@ class SystemMetricsService: ObservableObject {
             memMetrics.swapTotal = swapUsage.xsu_total
         }
 
-        DispatchQueue.main.async {
-            self.metrics.memory = memMetrics
-            self.objectWillChange.send()
-        }
+        metrics.memory = memMetrics
+        objectWillChange.send()
     }
 }

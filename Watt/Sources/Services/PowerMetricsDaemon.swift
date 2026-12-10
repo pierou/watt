@@ -1,5 +1,11 @@
 import Foundation
 
+/// Main-actor by construction (audit F06/F26). The old code created its timers on whatever
+/// thread happened to call `startReading`/`setAppVisible` — a background caller got a timer
+/// on a runloop that never runs, i.e. a silent stall. Every timer here is scheduled from
+/// main, and the privileged install/uninstall work runs off-main but only touches captured
+/// constants, hopping back to the actor for every piece of state.
+@MainActor
 class PowerMetricsDaemon: ObservableObject {
     static let shared = PowerMetricsDaemon()
 
@@ -38,9 +44,9 @@ class PowerMetricsDaemon: ObservableObject {
         checkInstallation()
     }
 
-    deinit {
-        stopReading()
-    }
+    // No deinit cleanup: the deinit of a main-actor class is nonisolated under Swift 6 and
+    // may not touch the timer. It does not need to — the timer fires into a `[weak self]`
+    // hop, so a deallocated daemon simply stops updating.
 
     func checkInstallation() {
         isInstalled = FileManager.default.fileExists(atPath: daemonPlistPath)
@@ -48,41 +54,48 @@ class PowerMetricsDaemon: ObservableObject {
     }
 
     func install() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+        // Everything the background work needs is captured as a constant first: the
+        // privileged step must not read actor state from another thread (F06/Swift 6).
+        let label = daemonLabel
+        let plistPath = daemonPlistPath
+        let feedDirPath = feedDir
+        let feedPath = metricsFilePath
+        let wrapperPath = cycleWrapperPath
+        let intervalMs = Int(sampleIntervalMs)
+        let useCycleWrapper = FileManager.default.fileExists(atPath: wrapperPath)
 
+        DispatchQueue.global(qos: .userInitiated).async {
             // Prefer the cycle wrapper when it is installed: a plain powermetrics daemon
             // re-opens the unbounded-feed bug (see cycleWrapperPath). The wrapper installs
             // via scripts/install-cycle-paste.sh (one sudo run by the user); without it this
             // falls back to the plain daemon, as before.
-            let useCycleWrapper = FileManager.default.fileExists(atPath: self.cycleWrapperPath)
             let programArgs: [String]
             if useCycleWrapper {
-                programArgs = ["/bin/bash", self.cycleWrapperPath, "900"]
+                programArgs = ["/bin/bash", wrapperPath, "900"]
             } else {
                 programArgs = ["/usr/bin/powermetrics", "--samplers", "cpu_power,gpu_power,ane_power",
-                               "-f", "plist", "-i", "\(Int(self.sampleIntervalMs))", "-o", self.metricsFilePath]
+                               "-f", "plist", "-i", "\(intervalMs)", "-o", feedPath]
             }
             let argsXML = programArgs.map { "        <string>\($0)</string>" }.joined(separator: "\n")
 
             let daemonPlist = """
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>\(self.daemonLabel)</string>
-    <key>ProgramArguments</key>
-    <array>
-\(argsXML)
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-</dict>
-</plist>
-"""
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>\(label)</string>
+        <key>ProgramArguments</key>
+        <array>
+    \(argsXML)
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>KeepAlive</key>
+        <true/>
+    </dict>
+    </plist>
+    """.trimmingCharacters(in: .whitespaces)
 
             // F14: no /tmp staging. The old flow wrote the plist from user space to
             // /tmp/watt-install-plist.plist and had root `cp` it — a user-writable file was
@@ -91,31 +104,32 @@ class PowerMetricsDaemon: ObservableObject {
             // fixed (label, paths, powermetrics args) and no user-writable intermediate
             // exists at any point.
             let installCmd = """
-mkdir -p '\(self.feedDir)' && chown root:wheel '\(self.feedDir)' && chmod 755 '\(self.feedDir)' && \
-cat > '\(self.daemonPlistPath)' <<'WATT_PLIST'
-\(daemonPlist)
-WATT_PLIST
-chmod 644 '\(self.daemonPlistPath)' && chown root:wheel '\(self.daemonPlistPath)' && \
-launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null; \
-launchctl bootstrap system '\(self.daemonPlistPath)'
-"""
+    mkdir -p '\(feedDirPath)' && chown root:wheel '\(feedDirPath)' && chmod 755 '\(feedDirPath)' && \
+    cat > '\(plistPath)' <<'WATT_PLIST'
+    \(daemonPlist)
+    WATT_PLIST
+    chmod 644 '\(plistPath)' && chown root:wheel '\(plistPath)' && \
+    launchctl bootout system '\(plistPath)' 2>/dev/null; \
+    launchctl bootstrap system '\(plistPath)'
+    """.trimmingCharacters(in: .whitespaces)
 
             let promptText = """
-Watt needs administrator privileges to install a system service for accurate hardware monitoring.
+    Watt needs administrator privileges to install a system service for accurate hardware monitoring.
 
-What this does:
-• Runs Apple's 'powermetrics' tool to read CPU, GPU, and ANE usage
-• Provides real-time usage data updated every \(Int(self.sampleIntervalMs))ms
+    What this does:
+    • Runs Apple's 'powermetrics' tool to read CPU, GPU, and ANE usage
+    • Provides real-time usage data updated every \(intervalMs)ms
 
-Files installed:
-• /Library/LaunchDaemons/com.watt.powermetrics.plist
-• /Library/Caches/watt/ (the metrics feed directory)
+    Files installed:
+    • /Library/LaunchDaemons/com.watt.powermetrics.plist
+    • /Library/Caches/watt/ (the metrics feed directory)
 
-This is a one-time setup that persists across reboots.
-"""
+    This is a one-time setup that persists across reboots.
+    """.trimmingCharacters(in: .whitespaces)
+
             let appleScript = """
-do shell script "\(installCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))" with administrator privileges with prompt "\(promptText.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))"
-"""
+    do shell script "\(installCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))" with administrator privileges with prompt "\(promptText.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))"
+    """
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -125,70 +139,80 @@ do shell script "\(installCmd.replacingOccurrences(of: "\\", with: "\\\\").repla
             process.standardOutput = pipe
             process.standardError = pipe
 
+            var failed = false
+            var errorMessage = "Installation failed"
             do {
                 try process.run()
                 process.waitUntilExit()
-
-                DispatchQueue.main.async {
-                    if process.terminationStatus == 0 {
-                        self.isInstalled = true
-                        self.isRunning = true
-                        self.lastError = nil
-                        self.startReading()
-                    } else {
-                        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                        if output.contains("User canceled") || output.contains("-128") {
-                            self.lastError = "Setup cancelled"
-                        } else {
-                            self.lastError = "Installation failed"
-                        }
-                        self.isInstalled = false
+                if process.terminationStatus != 0 {
+                    failed = true
+                    let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    if output.contains("User canceled") || output.contains("-128") {
+                        errorMessage = "Setup cancelled"
                     }
                 }
             } catch {
-                DispatchQueue.main.async {
-                    self.lastError = error.localizedDescription
+                failed = true
+                errorMessage = error.localizedDescription
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if failed {
+                    self.lastError = errorMessage
                     self.isInstalled = false
+                } else {
+                    self.isInstalled = true
+                    self.isRunning = true
+                    self.lastError = nil
+                    self.startReading()
                 }
             }
         }
     }
 
     func uninstall() {
+        let plistPath = daemonPlistPath
+        let feedPath = metricsFilePath
+        let legacyFeedPath = legacyMetricsFilePath
         let uninstallCmd = """
-launchctl bootout system '\(daemonPlistPath)' 2>/dev/null; \
-rm -f '\(daemonPlistPath)' '\(metricsFilePath)' '\(legacyMetricsFilePath)'
-"""
+        launchctl bootout system '\(plistPath)' 2>/dev/null; \
+        rm -f '\(plistPath)' '\(feedPath)' '\(legacyFeedPath)'
+        """
 
         let uninstallPrompt = """
-Watt will remove the system monitoring service.
+        Watt will remove the system monitoring service.
 
-Files to be removed:
-• /Library/LaunchDaemons/com.watt.powermetrics.plist
+        Files to be removed:
+        • /Library/LaunchDaemons/com.watt.powermetrics.plist
 
-CPU, GPU, and ANE metrics will no longer be available after removal.
-"""
+        CPU, GPU, and ANE metrics will no longer be available after removal.
+        """
         let appleScript = """
-do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(uninstallPrompt.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))"
-"""
+        do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(uninstallPrompt.replacingOccurrences(of: "\"", with: "\\\""))"
+        """
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             process.arguments = ["-e", appleScript]
 
+            var errorMessage: String?
             do {
                 try process.run()
                 process.waitUntilExit()
-
-                DispatchQueue.main.async {
-                    self?.isInstalled = false
-                    self?.isRunning = false
-                    self?.stopReading()
-                }
             } catch {
-                DispatchQueue.main.async {
-                    self?.lastError = error.localizedDescription
+                errorMessage = error.localizedDescription
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if let errorMessage = errorMessage {
+                    self.lastError = errorMessage
+                } else {
+                    self.isInstalled = false
+                    self.isRunning = false
+                    self.stopReading()
                 }
             }
         }
@@ -217,7 +241,7 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         let tolerance: TimeInterval = isAppVisible ? 0.1 : 0.5
 
         readTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.readMetricsFile()
+            Task { @MainActor in self?.readMetricsFile() }
         }
         readTimer?.tolerance = tolerance
     }
@@ -298,10 +322,8 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
             if let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
 
-        DispatchQueue.main.async {
-            self.gpuUsage = min(max(gpu, 0), 100)
-            self.aneUsage = min(max(anePwr > 0 ? (anePwr / 8.0) * 100.0 : 0, 0), 100)
-            (self.anePower, self.cpuPower, self.gpuPower, self.packagePower) = (max(anePwr, 0), max(cpuPwr, 0), max(gpuPwr, 0), max(pkgPwr, 0))
-        }
+        gpuUsage = min(max(gpu, 0), 100)
+        aneUsage = min(max(anePwr > 0 ? (anePwr / 8.0) * 100.0 : 0, 0), 100)
+        (anePower, cpuPower, gpuPower, packagePower) = (max(anePwr, 0), max(cpuPwr, 0), max(gpuPwr, 0), max(pkgPwr, 0))
     }
 }
