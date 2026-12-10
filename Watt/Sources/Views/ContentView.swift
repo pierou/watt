@@ -3,6 +3,7 @@ import ServiceManagement
 
 private func batteryColor(for level: Int) -> Color { level <= 20 ? .red : level <= 40 ? .orange : .green }
 private func batteryIcon(for level: Int) -> String { level <= 10 ? "battery.0" : level <= 25 ? "battery.25" : level <= 50 ? "battery.50" : level <= 75 ? "battery.75" : "battery.100" }
+private func batteryRateText(_ rate: Double) -> String { String(format: "%@%.2f%%/m", rate >= 0 ? "+" : "", rate) }
 
 // MARK: - Liquid Glass helpers (macOS 26+), with graceful fallback
 
@@ -185,7 +186,7 @@ struct BatterySection: View {
     var body: some View {
         NativeSectionView(title: "Battery") {
             if let battery = powerMonitor.batteryInfo {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
                     BatteryIconView(
                         percentage: battery.currentCapacity,
                         voltage: battery.voltage,
@@ -200,6 +201,11 @@ struct BatterySection: View {
                         StatRow(label: "Cycles", value: "\(battery.cycleCount)")
                         StatRow(label: "Temp", value: battery.temperature > 0 ? String(format: "%.0f°C", battery.temperature) : "—")
                         StatRow(label: "Health", value: battery.batteryHealth > 0 ? String(format: "%.0f%%", battery.batteryHealth) : "—")
+                        StatRow(
+                            label: "Rate",
+                            value: batteryRateText(powerMonitor.batteryRatePerMinute),
+                            valueColor: powerMonitor.batteryRatePerMinute >= 0 ? .green : .orange
+                        )
                     }
 
                     Spacer()
@@ -215,6 +221,8 @@ struct BatterySection: View {
                                 if charger.watts > 0 {
                                     Text("\(charger.watts)W")
                                         .font(.system(size: 13, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize()
                                 }
                             }
 
@@ -341,6 +349,7 @@ struct BatteryIconView: View {
 struct StatRow: View {
     let label: String
     let value: String
+    var valueColor: Color? = nil
 
     var body: some View {
         HStack(spacing: 4) {
@@ -351,9 +360,15 @@ struct StatRow: View {
             Spacer()
             Text(value)
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(valueColor ?? .primary)
+                // Keep the value on a single line (e.g. "+8.80%/m" must not wrap).
+                .lineLimit(1)
+                .fixedSize()
         }
-        .frame(width: 80)
+        // 92 pt fits "Rate" + a full "+8.80%/m" value on one line. The Battery
+        // row's gap is 8 pt (not 10) to keep the row from overflowing and
+        // squeezing the charger block (which wrapped "140W" at 96 pt).
+        .frame(width: 92)
     }
 }
 
@@ -374,8 +389,14 @@ struct PowerFlowSection: View {
     /// Input through USB-C ports (dock/display feeding the Mac), W.
     private var powerInputViaUSB: Bool { powerMonitor.powerInputViaUSB }
     /// The machine's own draw: system metering includes USB delivery, so
-    /// subtract it to show compute/storage separately from peripherals.
-    private var systemPowerNet: Double { max(0, systemPower - totalUSBPower) }
+    /// subtract it to show compute/storage separately from peripherals. A port
+    /// the user has folded into System (tapped its row) is added back.
+    private var foldedUSBWatts: Double {
+        powerMonitor.usbPorts
+            .filter { powerMonitor.foldedUSBPorts.contains($0.portIndex) }
+            .reduce(0) { $0 + $1.watts }
+    }
+    private var systemPowerNet: Double { max(0, systemPower - totalUSBPower + foldedUSBWatts) }
 
     var body: some View {
         NativeSectionView(title: "Power Flow") {
@@ -426,13 +447,22 @@ struct PowerFlowSection: View {
                         )
                         // One node per attached port, including a freshly
                         // replugged one still waiting for its metered watts.
+                        // Tap a row to fold its watts into System (dimmed,
+                        // persisted); tap again to restore the row.
                         ForEach(powerMonitor.usbPorts) { port in
+                            let folded = powerMonitor.foldedUSBPorts.contains(port.portIndex)
                             PowerNodeView(
                                 label: "USB \(port.portIndex)",
                                 value: port.watts >= 0.05 ? String(format: "%.1fW", port.watts) : "—",
                                 icon: "cable.coaxial",
-                                color: .purple
+                                color: .purple,
+                                folded: folded
                             )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                powerMonitor.toggleUSBPortFolded(port.portIndex)
+                            }
+                            .help(folded ? "Restore this port's row" : "Fold this port's watts into System")
                         }
                         PowerNodeView(
                             label: "Battery",
@@ -450,12 +480,19 @@ struct PowerFlowSection: View {
                             color: .blue
                         )
                         ForEach(powerMonitor.usbPorts) { port in
+                            let folded = powerMonitor.foldedUSBPorts.contains(port.portIndex)
                             PowerNodeView(
                                 label: "USB \(port.portIndex)",
                                 value: port.watts >= 0.05 ? String(format: "%.1fW", port.watts) : "—",
                                 icon: "cable.coaxial",
-                                color: .purple
+                                color: .purple,
+                                folded: folded
                             )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                powerMonitor.toggleUSBPortFolded(port.portIndex)
+                            }
+                            .help(folded ? "Restore this port's row" : "Fold this port's watts into System")
                         }
                     }
                 }
@@ -502,30 +539,51 @@ struct PowerNodeView: View {
     let value: String
     let icon: String
     let color: Color
+    /// Compact look for a USB row folded into System: no wattage (System
+    /// carries it), just the icon + the "USB n" label, so the row stays
+    /// identifiable and tappable without adding information to the panel.
+    var folded: Bool = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(color)
-                .frame(width: 16)
-
-            VStack(alignment: .leading, spacing: 0) {
-                Text(value)
-                    .font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
+        if folded {
+            // Minimal: no wattage (System carries it now), just the icon and
+            // the "USB n" label, so the row stays identifiable and tappable
+            // without adding information to the panel.
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.tertiary)
                 Text(label)
                     .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2)
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(color)
+                    .frame(width: 16)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(value)
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                    Text(label)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.03))
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .frame(maxWidth: .infinity)
-        .background(Color.primary.opacity(0.03))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }
 
@@ -546,8 +604,7 @@ struct HistorySection: View {
                 HStack(spacing: 0) {
                     StatColumn(
                         items: [
-                            ("Rate", formatBatteryRate(powerMonitor.batteryRatePerMinute), powerMonitor.batteryRatePerMinute >= 0 ? .green : .orange),
-                            ("", Money.minor(powerMonitor.costPerHour, powerMonitor.currency) + "/hr", .red)
+                            ("Now", Money.minor(powerMonitor.costPerHour, powerMonitor.currency) + "/hr", nil)
                         ]
                     )
 
@@ -578,7 +635,6 @@ struct HistorySection: View {
     }
 
     private func formatEnergy(_ wh: Double) -> String { wh >= 1000 ? String(format: "%.1f kWh", wh / 1000) : String(format: "%.0f Wh", wh) }
-    private func formatBatteryRate(_ rate: Double) -> String { String(format: "%@%.2f%%/m", rate >= 0 ? "+" : "", rate) }
 }
 
 struct StatColumn: View {

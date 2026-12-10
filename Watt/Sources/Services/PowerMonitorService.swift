@@ -138,6 +138,23 @@ class PowerMonitorService: ObservableObject {
     /// How long a provisional row lives waiting for the metered entry. The
     /// metering publication was measured at 59 s; 75 s leaves headroom.
     private let usbNegotiationWindow: TimeInterval = 75
+
+    /// Physical port numbers the user has folded into System by tapping their
+    /// USB row. Persisted; the wattage of a folded port is added back to the
+    /// System node (see `systemPowerNet` in the view). Re-plugging a folded port
+    /// brings its row back — folding is a display choice, not an un-attach.
+    @Published private(set) var foldedUSBPorts: Set<Int> = []
+
+    /// Fold a port into System (tap its USB row). Removing it from the set
+    /// restores the row. Persists to UserDefaults.
+    func toggleUSBPortFolded(_ port: Int) {
+        if foldedUSBPorts.contains(port) {
+            foldedUSBPorts.remove(port)
+        } else {
+            foldedUSBPorts.insert(port)
+        }
+        UserDefaults.standard.set(Array(foldedUSBPorts), forKey: Keys.foldedUSBPorts)
+    }
     @Published var energyHistory: [EnergyReading] = []
 
     @Published private(set) var currentPower: Double = 0
@@ -210,6 +227,9 @@ class PowerMonitorService: ObservableObject {
         // Not persisted on purpose: the "I don't pay this wall" pause is session-scoped —
         // a fresh launch always meters again. See setNotPayingWall().
         static let notPayingWall = "com.watt.notPayingWall"
+        // Ports the user has folded into System by tapping their USB row. Key is
+        // the physical port number; the value is irrelevant (presence = folded).
+        static let foldedUSBPorts = "com.watt.foldedUSBPorts"
     }
 
     init() {
@@ -273,6 +293,7 @@ class PowerMonitorService: ObservableObject {
             tariff.offPeakWindows = windows
         }
         currency = Currency(rawValue: defaults.string(forKey: Keys.currency) ?? "") ?? .usd
+        foldedUSBPorts = Set((defaults.array(forKey: Keys.foldedUSBPorts) as? [Int]) ?? [])
 
         currentDateString = todayDateString()
         let savedDate = defaults.string(forKey: Keys.todayDate) ?? ""
@@ -968,6 +989,10 @@ class PowerMonitorService: ObservableObject {
             ))
         }
 
+        // Folded ports are NOT dropped here: the row stays visible in a minimal
+        // form (icon + "USB n" label, no wattage) and its wattage is added back
+        // to System by `systemPowerNet` in the view. The view reads
+        // `foldedUSBPorts` to render the minimal state.
         return result.sorted { $0.portIndex < $1.portIndex }
     }
 
