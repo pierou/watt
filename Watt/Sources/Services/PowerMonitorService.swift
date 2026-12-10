@@ -458,6 +458,9 @@ class PowerMonitorService: ObservableObject {
         }
     }
 
+    /// US ZIP-prefix → state heuristic. Valid ONLY for US ZIPs: a French "69100" matches
+    /// the 691 prefix and used to yield state "NE" — a Nebraska rate rendered in euros,
+    /// silently (audit F09). Callers must gate on the detected country; the IP path does.
     private func getStateFromZipCode(_ zip: String) -> String? {
         let cleanZip = zip.filter { $0.isNumber }
         guard cleanZip.count >= 3 else { return nil }
@@ -489,21 +492,27 @@ class PowerMonitorService: ObservableObject {
         return nil
     }
 
+    /// F09: the rate table and the ZIP heuristic below are US-only. Gate on `country_code`
+    /// before applying anything: auto-detect from a non-US country leaves the user's rate
+    /// untouched instead of assigning them a US state's price.
     private func fetchElectricityCost() {
-        let url = URL(string: "https://ipapi.co/json/")!
+        guard let url = URL(string: "https://ipapi.co/json/") else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, error in
-            guard let data = data, error == nil else { return }
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let region = json["region_code"] as? String {
-                let rate = self?.getStateElectricityRate(state: region) ?? 0.12
-                DispatchQueue.main.async {
-                    self?.tariff.peakRate = rate
-                    self?.saveLifetimeStats()
-                }
+            guard let data = data, error == nil,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["country_code"] as? String) == "US",
+                  let region = json["region_code"] as? String else { return }
+            let rate = self?.getStateElectricityRate(state: region) ?? 0.12
+            DispatchQueue.main.async {
+                self?.tariff.peakRate = rate
+                self?.saveLifetimeStats()
             }
         }.resume()
     }
 
+    /// Hardcoded US state averages, inherited from upstream — undated and unsourced (audit
+    /// F09). Kept because the ZIP entry path needs them; do not extend to other countries
+    /// without a real, dated tariff source.
     private func getStateElectricityRate(state: String) -> Double {
         switch state {
         case "HI": return 0.33
