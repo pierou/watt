@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.ps
+import AppKit
 import Combine
 
 private struct SMCVersion { var data: (UInt8, UInt8, UInt8, UInt8, UInt16) = (0,0,0,0,0) }
@@ -96,15 +97,6 @@ private class SMCReader {
     }
 }
 
-struct DailyEnergyRecord: Codable, Identifiable {
-    var id: String { date }
-    let date: String
-    var energyUsed: Double
-    /// Wh of `energyUsed` billed at the off-peak rate. Nil in records written before
-    /// time-of-use pricing existed, and always nil under a flat tariff.
-    var offPeakEnergyUsed: Double?
-}
-
 class PowerMonitorService: ObservableObject {
     @Published var batteryInfo: BatteryInfo?
     @Published var chargerInfo: ChargerInfo?
@@ -160,16 +152,34 @@ class PowerMonitorService: ObservableObject {
     @Published private(set) var currentPower: Double = 0
     @Published private(set) var wallPower: Double = 0
     /// True while the user has declared the current wall is not theirs to pay
-    /// (coffee shop, train...). Metering continues; only cost stops accumulating.
+    /// (coffee shop, train...). Metering continues; cost stops accruing — and the
+    /// away interval is never charged, not even retroactively on unpause (N02).
     @Published private(set) var notPayingWall: Bool = false
     @Published private(set) var batteryPower: Double = 0
     @Published private(set) var systemPower: Double = 0
     private let powerChangeThreshold: Double = 0.2
-    @Published var lifetimeEnergyUsed: Double = 0
     @Published var lifetimeSessionCount: Int = 0
-    @Published var todayEnergyUsed: Double = 0
-    @Published var dailyHistory: [DailyEnergyRecord] = []
     @Published var batteryRatePerMinute: Double = 0
+
+    /// All energy and cost accounting lives here (audit 2026-12-10): cost accrues at
+    /// metering time at the rate in force then, the away pause books no cost, sleep-gap
+    /// samples are dropped, and day keys are locale-proof. The properties below are
+    /// read-only mirrors for the views; nothing mutates the mirrors directly.
+    @Published private(set) var ledger = EnergyLedger()
+
+    var todayEnergyUsed: Double { ledger.todayEnergyWh }
+    var lifetimeEnergyUsed: Double { ledger.lifetimeEnergyWh }
+    /// Wh charged at the off-peak rate. Stays 0 under a flat tariff, where every Wh is
+    /// priced by `electricityCostPerKwh` anyway.
+    var todayOffPeakEnergyUsed: Double { ledger.todayOffPeakEnergyWh }
+    var lifetimeOffPeakEnergyUsed: Double { ledger.lifetimeOffPeakEnergyWh }
+    var dailyHistory: [DailyEnergyRecord] { ledger.history }
+
+    /// Money accrued for today at the rates in force when each interval was metered.
+    /// Frozen while the wall is declared not paid (N02) — it is no longer zeroed, which
+    /// used to make the pause a display filter that re-billed the away interval on resume.
+    var lifetimeCost: Double { ledger.lifetimeCost }
+    var todayCost: Double { ledger.todayCost }
 
     /// Pricing model: flat, or peak/off-peak with an off-peak schedule.
     /// `electricityCostPerKwh` is the peak (or only) rate, so a stored flat rate from an
@@ -184,27 +194,12 @@ class PowerMonitorService: ObservableObject {
         set { tariff.peakRate = newValue }
     }
 
-    /// Wh charged at the off-peak rate. Stays 0 under a flat tariff, where every Wh is
-    /// priced by `electricityCostPerKwh` anyway.
-    @Published private(set) var todayOffPeakEnergyUsed: Double = 0
-    @Published private(set) var lifetimeOffPeakEnergyUsed: Double = 0
-
-    var lifetimeCost: Double {
-        cost(of: lifetimeEnergyUsed, offPeak: lifetimeOffPeakEnergyUsed)
-    }
-
-    /// Money for `wh` at the tariff in force. Off-peak energy is priced at the off-peak rate
-    /// only in time-of-use mode; a flat tariff has one rate for the whole day.
-    private func cost(of wh: Double, offPeak offPeakWh: Double) -> Double {
-        let offPeak = tariff.isTimeOfUse ? min(offPeakWh, wh) : 0
-        return ((wh - offPeak) / 1000.0) * tariff.peakRate + (offPeak / 1000.0) * tariff.offPeakRate
-    }
+    // Off-peak energy totals live in the ledger (mirrored above as read-only properties).
 
     private var timer: DispatchSourceTimer?
     private var lastReadingTime: Date
     private var lastWallReading: Double = 0
     private let smcReader = SMCReader()
-    private var currentDateString: String = ""
     private var isAppVisible: Bool = false
     private let timerQueue = DispatchQueue(label: "com.watt.powermonitor", qos: .utility)
     private var saveTimer: DispatchSourceTimer?
@@ -224,6 +219,10 @@ class PowerMonitorService: ObservableObject {
         static let currency = "com.watt.currency"
         static let lifetimeOffPeakEnergy = "com.watt.lifetimeOffPeakEnergy"
         static let todayOffPeakEnergy = "com.watt.todayOffPeakEnergy"
+        // Cost accrued at metering time (F05/N02). Absent in installs written before this
+        // existed; then it is derived once from the tariff in force and stored.
+        static let lifetimeCost = "com.watt.lifetimeCost"
+        static let todayCost = "com.watt.todayCost"
         // Not persisted on purpose: the "I don't pay this wall" pause is session-scoped —
         // a fresh launch always meters again. See setNotPayingWall().
         static let notPayingWall = "com.watt.notPayingWall"
@@ -238,12 +237,34 @@ class PowerMonitorService: ObservableObject {
         lifetimeSessionCount += 1
         startMonitoring()
         startPeriodicSave()
+
+        // F04: re-anchor the sampling clock after sleep, so a coalesced timer fire cannot
+        // integrate the sleep interval at pre-sleep wattage. The ledger's gap clamp is the
+        // backstop for sleeps the notification misses.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.handleWake()
+        }
+
+        // The last save happens here: `deinit` of a main-actor object cannot call back
+        // into main-isolated state, and a 60 s save window is too long to lose a day to.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.saveLifetimeStats()
+        }
     }
 
     deinit {
         stopMonitoring()
         saveTimer?.cancel()
-        saveLifetimeStats()
+    }
+
+    private func handleWake() {
+        ledger.resync(at: Date())
+        lastReadingTime = Date()
+        lastWallReading = 0
     }
 
     func startMonitoring() {
@@ -277,14 +298,14 @@ class PowerMonitorService: ObservableObject {
 
     private func loadLifetimeStats() {
         let defaults = UserDefaults.standard
-        lifetimeEnergyUsed = defaults.double(forKey: Keys.lifetimeEnergy)
         lifetimeSessionCount = defaults.integer(forKey: Keys.lifetimeSessions)
-        lifetimeOffPeakEnergyUsed = defaults.double(forKey: Keys.lifetimeOffPeakEnergy)
-        electricityCostPerKwh = max(0.01, defaults.double(forKey: Keys.electricityCost))
-        if electricityCostPerKwh == 0.01 { electricityCostPerKwh = 0.12 }
+        // F10: an absent key keeps the tariff default; a stored value is a real choice —
+        // a user who sets exactly 0.01 no longer gets "corrected" to 0.12 on next launch.
+        if let stored = defaults.object(forKey: Keys.electricityCost) as? Double {
+            tariff.peakRate = max(0.01, stored)
+        }
         autoFindElectricityCost = defaults.bool(forKey: Keys.autoFindCost)
         zipCode = defaults.string(forKey: Keys.zipCode) ?? ""
-        dailyHistory = (try? JSONDecoder().decode([DailyEnergyRecord].self, from: defaults.data(forKey: Keys.dailyHistory) ?? Data())) ?? []
 
         tariff.mode = Tariff.Mode(rawValue: defaults.string(forKey: Keys.tariffMode) ?? "") ?? .flat
         let storedOffPeak = defaults.double(forKey: Keys.offPeakRate)
@@ -295,32 +316,70 @@ class PowerMonitorService: ObservableObject {
         currency = Currency(rawValue: defaults.string(forKey: Keys.currency) ?? "") ?? .usd
         foldedUSBPorts = Set((defaults.array(forKey: Keys.foldedUSBPorts) as? [Int]) ?? [])
 
-        currentDateString = todayDateString()
-        let savedDate = defaults.string(forKey: Keys.todayDate) ?? ""
-
-        if savedDate == currentDateString {
-            todayEnergyUsed = defaults.double(forKey: Keys.todayEnergy)
-            todayOffPeakEnergyUsed = defaults.double(forKey: Keys.todayOffPeakEnergy)
-        } else if !savedDate.isEmpty, defaults.double(forKey: Keys.todayEnergy) > 0 {
-            archiveDay(date: savedDate,
-                       energy: defaults.double(forKey: Keys.todayEnergy),
-                       offPeak: defaults.double(forKey: Keys.todayOffPeakEnergy))
-            todayEnergyUsed = 0
-            todayOffPeakEnergyUsed = 0
-            defaults.set(currentDateString, forKey: Keys.todayDate)
+        // Legacy migration: money accrued before cost-accrual-at-metering-time existed is
+        // derived ONCE from the tariff in force (the old computed display) and stored, so
+        // later tariff edits never rewrite it. Records from before time-of-use keep a nil
+        // off-peak split and price flat.
+        var history = (try? JSONDecoder().decode([DailyEnergyRecord].self, from: defaults.data(forKey: Keys.dailyHistory) ?? Data())) ?? []
+        for i in history.indices where history[i].cost == nil {
+            history[i].cost = EnergyLedger.price(energyWh: history[i].energyUsed,
+                                                 offPeakEnergyWh: history[i].offPeakEnergyUsed ?? 0,
+                                                 tariff: tariff)
         }
+
+        let savedEnergy = defaults.double(forKey: Keys.todayEnergy)
+        let savedOffPeak = defaults.double(forKey: Keys.todayOffPeakEnergy)
+        let savedDate = defaults.string(forKey: Keys.todayDate) ?? ""
+        let todayKey = EnergyLedger.dayKey(from: Date())
+        var archivedHistory = history
+        var carryTodayEnergy = 0.0
+        var carryTodayOffPeak = 0.0
+        var carryTodayCost = 0.0
+
+        if savedDate == todayKey {
+            carryTodayEnergy = savedEnergy
+            carryTodayOffPeak = savedOffPeak
+            carryTodayCost = defaults.object(forKey: Keys.todayCost) as? Double
+                ?? EnergyLedger.price(energyWh: savedEnergy, offPeakEnergyWh: savedOffPeak, tariff: tariff)
+        } else if !savedDate.isEmpty, savedEnergy > 0 {
+            archivedHistory.append(DailyEnergyRecord(date: savedDate,
+                                                     energyUsed: savedEnergy,
+                                                     offPeakEnergyUsed: savedOffPeak,
+                                                     cost: defaults.object(forKey: Keys.todayCost) as? Double
+                                                         ?? EnergyLedger.price(energyWh: savedEnergy,
+                                                                               offPeakEnergyWh: savedOffPeak,
+                                                                               tariff: tariff)))
+            if archivedHistory.count > EnergyLedger.maxHistoryDays {
+                archivedHistory.removeFirst(archivedHistory.count - EnergyLedger.maxHistoryDays)
+            }
+            defaults.set(todayKey, forKey: Keys.todayDate)
+        }
+
+        ledger = EnergyLedger(day: todayKey,
+                              todayEnergyWh: carryTodayEnergy,
+                              todayOffPeakEnergyWh: carryTodayOffPeak,
+                              todayCost: carryTodayCost,
+                              lifetimeEnergyWh: defaults.double(forKey: Keys.lifetimeEnergy),
+                              lifetimeOffPeakEnergyWh: defaults.double(forKey: Keys.lifetimeOffPeakEnergy),
+                              lifetimeCost: defaults.object(forKey: Keys.lifetimeCost) as? Double
+                                  ?? EnergyLedger.price(energyWh: defaults.double(forKey: Keys.lifetimeEnergy),
+                                                        offPeakEnergyWh: defaults.double(forKey: Keys.lifetimeOffPeakEnergy),
+                                                        tariff: tariff),
+                              history: archivedHistory)
 
         if autoFindElectricityCost { fetchElectricityCost() }
     }
 
     private func saveLifetimeStats() {
         let defaults = UserDefaults.standard
-        defaults.set(lifetimeEnergyUsed, forKey: Keys.lifetimeEnergy)
+        defaults.set(ledger.lifetimeEnergyWh, forKey: Keys.lifetimeEnergy)
         defaults.set(lifetimeSessionCount, forKey: Keys.lifetimeSessions)
-        defaults.set(lifetimeOffPeakEnergyUsed, forKey: Keys.lifetimeOffPeakEnergy)
-        defaults.set(todayEnergyUsed, forKey: Keys.todayEnergy)
-        defaults.set(todayOffPeakEnergyUsed, forKey: Keys.todayOffPeakEnergy)
-        defaults.set(currentDateString, forKey: Keys.todayDate)
+        defaults.set(ledger.lifetimeOffPeakEnergyWh, forKey: Keys.lifetimeOffPeakEnergy)
+        defaults.set(ledger.lifetimeCost, forKey: Keys.lifetimeCost)
+        defaults.set(ledger.todayEnergyWh, forKey: Keys.todayEnergy)
+        defaults.set(ledger.todayOffPeakEnergyWh, forKey: Keys.todayOffPeakEnergy)
+        defaults.set(ledger.todayCost, forKey: Keys.todayCost)
+        defaults.set(ledger.day, forKey: Keys.todayDate)
         defaults.set(electricityCostPerKwh, forKey: Keys.electricityCost)
         defaults.set(autoFindElectricityCost, forKey: Keys.autoFindCost)
         defaults.set(zipCode, forKey: Keys.zipCode)
@@ -328,7 +387,7 @@ class PowerMonitorService: ObservableObject {
         defaults.set(tariff.offPeakRate, forKey: Keys.offPeakRate)
         defaults.set(Tariff.windowsText(tariff.offPeakWindows), forKey: Keys.offPeakWindows)
         defaults.set(currency.rawValue, forKey: Keys.currency)
-        if let data = try? JSONEncoder().encode(dailyHistory) {
+        if let data = try? JSONEncoder().encode(ledger.history) {
             defaults.set(data, forKey: Keys.dailyHistory)
         }
     }
@@ -336,9 +395,10 @@ class PowerMonitorService: ObservableObject {
     // MARK: Pricing controls
 
     /// Declares (or retracts) that the wall being drawn from is not paid by the user.
-    /// Session-scoped: not stored, so a fresh launch meters again. Energy accounting
-    /// stops while it is set (the W tile and history chart keep working); cost
-    /// displays follow the totals, so they freeze too.
+    /// Session-scoped: not stored, so a fresh launch meters again. Energy metering keeps
+    /// running (the W tile and history chart stay live); cost simply does not accrue while
+    /// set — the away interval is never billed, and unpausing does not charge it
+    /// retroactively (N02). The Today row shows the cost accrued before the pause, frozen.
     func setNotPayingWall(_ on: Bool) {
         DispatchQueue.main.async {
             self.notPayingWall = on
@@ -391,10 +451,9 @@ class PowerMonitorService: ObservableObject {
 
     func resetAllStatistics() {
         DispatchQueue.main.async {
-            (self.lifetimeEnergyUsed, self.lifetimeSessionCount, self.todayEnergyUsed) = (0, 0, 0)
-            (self.lifetimeOffPeakEnergyUsed, self.todayOffPeakEnergyUsed) = (0, 0)
-            (self.dailyHistory, self.energyHistory) = ([], [])
-            self.currentDateString = self.todayDateString()
+            self.ledger = EnergyLedger()
+            self.lifetimeSessionCount = 0
+            self.energyHistory = []
             self.saveLifetimeStats()
         }
     }
@@ -462,28 +521,11 @@ class PowerMonitorService: ObservableObject {
         }
     }
 
-    private func archiveDay(date: String, energy: Double, offPeak: Double = 0) {
-        if let index = dailyHistory.firstIndex(where: { $0.date == date }) {
-            dailyHistory[index].energyUsed = energy
-            dailyHistory[index].offPeakEnergyUsed = offPeak
-        } else {
-            dailyHistory.append(DailyEnergyRecord(date: date, energyUsed: energy, offPeakEnergyUsed: offPeak))
-            if dailyHistory.count > 90 { dailyHistory.removeFirst(dailyHistory.count - 90) }
-        }
-    }
-
-    private func todayDateString() -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date())
-    }
-
-    private func checkDayChange() {
-        let now = todayDateString()
-        guard now != currentDateString else { return }
-        if todayEnergyUsed > 0 { archiveDay(date: currentDateString, energy: todayEnergyUsed, offPeak: todayOffPeakEnergyUsed) }
-        todayEnergyUsed = 0
-        todayOffPeakEnergyUsed = 0
-        currentDateString = now
-        UserDefaults.standard.set(now, forKey: Keys.todayDate)
+    private func rollDayIfNeeded() {
+        let key = EnergyLedger.dayKey(from: Date())
+        guard key != ledger.day else { return }
+        ledger.rollDay(to: key)
+        UserDefaults.standard.set(key, forKey: Keys.todayDate)
         saveLifetimeStats()
     }
 
@@ -595,29 +637,34 @@ class PowerMonitorService: ObservableObject {
 
     private func updateEnergyTracking() {
         let now = Date()
-        let timeDelta = now.timeIntervalSince(lastReadingTime) / 3600.0
+        let sampleStart = lastReadingTime
+        let timeDelta = now.timeIntervalSince(sampleStart) / 3600.0
 
-        checkDayChange()
+        rollDayIfNeeded()
 
         // Accounting basis (decision 2026-12-08): what the WALL delivers, in every case.
         // Plugged in: system draw + battery charging. On battery: zero — that energy was
         // already counted when it was pulled from the wall at charge time, so battery
         // discharge is never counted separately (the same Wh would be counted twice).
-        // While the user declares the wall is not theirs (notPayingWall), metering
-        // continues but cost stops accumulating (session-scoped).
+        //
+        // The ledger decides the rest (F04/F05/N02): a gap past maxSampleGapSeconds is
+        // dropped rather than integrated at stale wattage; the band and the rate are taken
+        // at the interval's START, so a sample straddling a boundary is priced in the band
+        // it was consumed in; and while the wall is declared not paid, energy meters but
+        // no cost accrues — the away interval is never billed, retroactively included.
+        var energyDelta = 0.0
         if wallPower > 0 || lastWallReading > 0 {
             let avgPower = (wallPower + lastWallReading) / 2.0
             if avgPower > 0 {
-                let energyDelta = avgPower * timeDelta
-                todayEnergyUsed += energyDelta
-                lifetimeEnergyUsed += energyDelta
-                // Attribute the interval to the band it was consumed in, not the one it is
-                // being read in — the sample straddles `lastReadingTime` → now.
-                if tariff.isOffPeak(at: lastReadingTime) {
-                    todayOffPeakEnergyUsed += energyDelta
-                    lifetimeOffPeakEnergyUsed += energyDelta
-                }
+                energyDelta = avgPower * timeDelta
             }
+        }
+        if energyDelta > 0 {
+            ledger.integrate(energyWh: energyDelta,
+                             offPeak: tariff.isTimeOfUse && tariff.isOffPeak(at: sampleStart),
+                             rate: tariff.rate(at: sampleStart),
+                             billed: !notPayingWall,
+                             at: now)
         }
 
         let reading = EnergyReading(timestamp: now, power: currentPower)
@@ -1150,13 +1197,11 @@ class PowerMonitorService: ObservableObject {
         return (wallPower / 1000.0) * tariff.rate(at: Date())
     }
 
-    var todayCost: Double {
-        guard !notPayingWall else { return 0 }
-        return cost(of: todayEnergyUsed, offPeak: todayOffPeakEnergyUsed)
-    }
+    // todayCost / lifetimeCost are ledger mirrors near the top of the class (N02: they no
+    // longer zero out or re-price during the away pause).
 
     /// Share of today's metered energy that fell in an off-peak window, 0...1.
     var todayOffPeakShare: Double {
-        todayEnergyUsed > 0 ? min(1, todayOffPeakEnergyUsed / todayEnergyUsed) : 0
+        ledger.todayEnergyWh > 0 ? min(1, ledger.todayOffPeakEnergyWh / ledger.todayEnergyWh) : 0
     }
 }
