@@ -1,4 +1,9 @@
 #!/bin/bash
+# DEPRECATED (2026-12-10, audit N03): the feed moved to /Library/Caches/watt/powermetrics.plist and
+# the cycle wrapper bounds it, so there is nothing left to reclaim on a current install. Kept only
+# for machines still running the pre-2026-12-10 /tmp daemon — run it once, then install the cycle
+# wrapper (scripts/install-cycle-paste.sh) and delete this script.
+#
 # Reclaim /tmp/watt_powermetrics.plist — the root powermetrics feed Watt reads.
 #
 # WHY THIS EXISTS. The root LaunchDaemon runs

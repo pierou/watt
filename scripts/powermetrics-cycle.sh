@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# powermetrics-cycle.sh — the durable fix for the /tmp/watt_powermetrics.plist leak.
+# powermetrics-cycle.sh — the durable fix for the feed-leak bug.
 #
 # WHY THIS EXISTS (measured 2026-12-01, after the truncate was run): truncating the feed frees its
 # blocks, but powermetrics keeps writing at its ORIGINAL file offset. The file then reads as sparse —
@@ -12,24 +12,39 @@
 # Bounded size = cycle x write rate. 15 min x ~117 KB / 3 s ~= 35 MB. Raise the cycle and the ceiling
 # rises with it; the Watt read loop tolerates the sub-second gap between cycles.
 #
+# FEED LOCATION (2026-12-10, audit N04): /Library/Caches/watt/powermetrics.plist, in a root-owned
+# directory — not /tmp, where any local user could pre-establish the inode a root process writes
+# into. The feed itself is 640 root:admin so power telemetry is not world-readable.
+#
 # INSTALL (root, one time) — replaces /Library/LaunchDaemons/com.watt.powermetrics.plist:
-#   1. cp ~/watt/scripts/powermetrics-cycle.sh /usr/local/sbin/powermetrics-cycle.sh && chmod 755 ...
-#   2. write the plist below, then: launchctl bootout system <plist> ; launchctl bootstrap system <plist>
+#   sudo bash <repo>/scripts/install-cycle-paste.sh   (does all of the below)
+# or by hand:
+#   1. cp scripts/powermetrics-cycle.sh /usr/local/sbin/powermetrics-cycle.sh && chmod 755 ...
+#   2. mkdir -p /Library/Caches/watt && chown root:wheel /Library/Caches/watt && chmod 755 ...
+#   3. write the plist (scripts/com.watt.powermetrics.plist), then:
+#      launchctl bootout system <plist> ; launchctl bootstrap system <plist>
 # A plist with ProgramArguments = /bin/bash, /usr/local/sbin/powermetrics-cycle.sh, 900.
 #
-# This script is NOT a replacement for the app patch: the app still needs its timer so the UI keeps
-# reading a fresh feed when the window is closed. The two fixes address different halves of the bug.
+# This script is NOT a replacement for the app: Watt reads the feed and refreshes its UI from it.
+# Since 2026-12-10 Watt's in-app installer also prefers this wrapper when it is present.
+
 set -uo pipefail
 
-FEED="${FEED:-/tmp/watt_powermetrics.plist}"
+FEED="${FEED:-/Library/Caches/watt/powermetrics.plist}"
 CYCLE="${1:-900}"
 
 case "$CYCLE" in (*[!0-9]*|'') echo "cycle must be seconds (integer)" >&2; exit 2 ;; esac
+
+# Root-owned directory for the feed (idempotent; no-op when already in place).
+mkdir -p "$(dirname "$FEED")" && chown root:wheel "$(dirname "$FEED")" && chmod 755 "$(dirname "$FEED")"
 
 echo "powermetrics-cycle: feed=$FEED cycle=${CYCLE}s"
 while :; do
   # Fresh content before every start: offset 0 for the new process, no sparse inheritance.
   : > "$FEED"
+  # 640 root:admin — the app (running as an admin user) reads it; other local users cannot.
+  chown root:admin "$FEED" 2>/dev/null || chown root:wheel "$FEED" 2>/dev/null || true
+  chmod 640 "$FEED" 2>/dev/null || true
   /usr/bin/powermetrics --samplers cpu_power,gpu_power,ane_power -f plist -i 1000 -o "$FEED" &
   pid=$!
   # Poll instead of one long sleep: if powermetrics dies early (crash), restart it at once

@@ -5,7 +5,18 @@ class PowerMetricsDaemon: ObservableObject {
 
     private let daemonLabel = "com.watt.powermetrics"
     private let daemonPlistPath = "/Library/LaunchDaemons/com.watt.powermetrics.plist"
-    private let metricsFilePath = "/tmp/watt_powermetrics.plist"
+    /// The metrics feed lives in a root-owned directory, not /tmp (audit N04/F14): the old
+    /// /tmp path let any local user pre-establish the inode a root process writes into, and
+    /// left the machine's power telemetry world-readable. /Library/Caches/watt is created
+    /// root:wheel 755 by the installer; the wrapper installs the feed 640 root:admin.
+    private let feedDir = "/Library/Caches/watt"
+    private let metricsFilePath = "/Library/Caches/watt/powermetrics.plist"
+    /// Legacy feed path, still removed on uninstall so old installs clean up after themselves.
+    private let legacyMetricsFilePath = "/tmp/watt_powermetrics.plist"
+    /// The cycle wrapper's installed location; when present, the daemon runs it instead of
+    /// plain powermetrics so the feed stays bounded (~35 MB per 15-min cycle). Measured
+    /// 2026-12-01: a plain daemon grew the feed ~2.7 GB/day and truncation could not bound it.
+    private let cycleWrapperPath = "/usr/local/sbin/powermetrics-cycle.sh"
 
     @Published var isInstalled: Bool = false
     @Published var isRunning: Bool = false
@@ -19,20 +30,15 @@ class PowerMetricsDaemon: ObservableObject {
     @Published var packagePower: Double = 0
 
     private var readTimer: Timer?
-    private var truncateTimer: Timer?
     private let sampleIntervalMs: Double = 1000
     private var lastFileModDate: Date?
-    private var lastTruncateTime: Date = Date()
-    private let truncateIntervalSeconds: TimeInterval = 300
     private var isAppVisible: Bool = false
 
     init() {
         checkInstallation()
-        startTruncationTimer()
     }
 
     deinit {
-        truncateTimer?.invalidate()
         stopReading()
     }
 
@@ -45,6 +51,20 @@ class PowerMetricsDaemon: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
+            // Prefer the cycle wrapper when it is installed: a plain powermetrics daemon
+            // re-opens the unbounded-feed bug (see cycleWrapperPath). The wrapper installs
+            // via scripts/install-cycle-paste.sh (one sudo run by the user); without it this
+            // falls back to the plain daemon, as before.
+            let useCycleWrapper = FileManager.default.fileExists(atPath: self.cycleWrapperPath)
+            let programArgs: [String]
+            if useCycleWrapper {
+                programArgs = ["/bin/bash", self.cycleWrapperPath, "900"]
+            } else {
+                programArgs = ["/usr/bin/powermetrics", "--samplers", "cpu_power,gpu_power,ane_power",
+                               "-f", "plist", "-i", "\(Int(self.sampleIntervalMs))", "-o", self.metricsFilePath]
+            }
+            let argsXML = programArgs.map { "        <string>\($0)</string>" }.joined(separator: "\n")
+
             let daemonPlist = """
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -54,15 +74,7 @@ class PowerMetricsDaemon: ObservableObject {
     <string>\(self.daemonLabel)</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/powermetrics</string>
-        <string>--samplers</string>
-        <string>cpu_power,gpu_power,ane_power</string>
-        <string>-f</string>
-        <string>plist</string>
-        <string>-i</string>
-        <string>\(Int(self.sampleIntervalMs))</string>
-        <string>-o</string>
-        <string>\(self.metricsFilePath)</string>
+\(argsXML)
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -72,24 +84,20 @@ class PowerMetricsDaemon: ObservableObject {
 </plist>
 """
 
-            let tempPlist = "/tmp/watt-install-plist.plist"
-
-            do {
-                try daemonPlist.write(toFile: tempPlist, atomically: true, encoding: .utf8)
-            } catch {
-                DispatchQueue.main.async {
-                    self.lastError = "Failed to create temp file: \(error.localizedDescription)"
-                }
-                return
-            }
-
+            // F14: no /tmp staging. The old flow wrote the plist from user space to
+            // /tmp/watt-install-plist.plist and had root `cp` it — a user-writable file was
+            // the direct input to a persistent root daemon, racable by any local process.
+            // Root now writes the plist itself, via a quoted heredoc: the content above is
+            // fixed (label, paths, powermetrics args) and no user-writable intermediate
+            // exists at any point.
             let installCmd = """
-cp '\(tempPlist)' '\(self.daemonPlistPath)' && \
-chmod 644 '\(self.daemonPlistPath)' && \
-chown root:wheel '\(self.daemonPlistPath)' && \
+mkdir -p '\(self.feedDir)' && chown root:wheel '\(self.feedDir)' && chmod 755 '\(self.feedDir)' && \
+cat > '\(self.daemonPlistPath)' <<'WATT_PLIST'
+\(daemonPlist)
+WATT_PLIST
+chmod 644 '\(self.daemonPlistPath)' && chown root:wheel '\(self.daemonPlistPath)' && \
 launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null; \
-launchctl bootstrap system '\(self.daemonPlistPath)' && \
-rm -f '\(tempPlist)'
+launchctl bootstrap system '\(self.daemonPlistPath)'
 """
 
             let promptText = """
@@ -101,6 +109,7 @@ What this does:
 
 Files installed:
 • /Library/LaunchDaemons/com.watt.powermetrics.plist
+• /Library/Caches/watt/ (the metrics feed directory)
 
 This is a one-time setup that persists across reboots.
 """
@@ -148,7 +157,7 @@ do shell script "\(installCmd.replacingOccurrences(of: "\\", with: "\\\\").repla
     func uninstall() {
         let uninstallCmd = """
 launchctl bootout system '\(daemonPlistPath)' 2>/dev/null; \
-rm -f '\(daemonPlistPath)' '\(metricsFilePath)'
+rm -f '\(daemonPlistPath)' '\(metricsFilePath)' '\(legacyMetricsFilePath)'
 """
 
         let uninstallPrompt = """
@@ -194,8 +203,6 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
     func stopReading() {
         readTimer?.invalidate()
         readTimer = nil
-        truncateTimer?.invalidate()
-        truncateTimer = nil
     }
 
     func setAppVisible(_ visible: Bool) {
@@ -215,35 +222,12 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         readTimer?.tolerance = tolerance
     }
 
-    // Best-effort tail truncate every truncateIntervalSeconds, independent of app visibility.
-    // REALITY CHECK (2026-12-08): this CANNOT bound the feed. The file is root:wheel mode 644,
-    // so a user-run Watt can never open it for writing; and powermetrics writes at a fixed file
-    // offset, so truncation only leaves a sparse file that re-inflates — only restarting the
-    // process resets the offset (measured 2026-12-01: 4.65 GB logical / 192 MB allocated).
-    // The durable fix is the root cycling wrapper: scripts/powermetrics-cycle.sh installed via
-    // scripts/install-cycle-paste.sh (one sudo run by the user). Kept here as harmless
-    // best-effort; do not rely on it for bounding.
-    private func startTruncationTimer() {
-        truncateTimer = Timer.scheduledTimer(withTimeInterval: truncateIntervalSeconds, repeats: true) { [weak self] _ in
-            self?.truncateIfLarge()
-        }
-    }
-
-    private func truncateIfLarge() {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: metricsFilePath) else { return }
-
-        do {
-            let attrs = try fm.attributesOfItem(atPath: metricsFilePath)
-            let fileSize = attrs[.size] as? UInt64 ?? 0
-            if fileSize > 1_000_000 && Date().timeIntervalSince(lastTruncateTime) > truncateIntervalSeconds {
-                truncateMetricsFile()
-                lastTruncateTime = Date()
-            }
-        } catch {
-            // Ignore — likely a permissions or path issue.
-        }
-    }
+    // The old tail-truncate machinery (truncateTimer / truncateIfLarge / truncateMetricsFile)
+    // was deleted 2026-12-10 (audit N03): it could never succeed — the feed is root-owned and
+    // a user-run Watt cannot open it for writing — and truncation could not bound the feed
+    // anyway, because powermetrics writes at a fixed file offset (measured 2026-12-01: 4.65 GB
+    // logical / 192 MB allocated, re-inflating). Bounding is the cycle wrapper's job
+    // (scripts/powermetrics-cycle.sh), which restarts powermetrics so the offset resets.
 
     private func readMetricsFile() {
         let fm = FileManager.default
@@ -284,28 +268,6 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         guard plistData.count > 100,
               let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else { return }
         parseMetrics(plist)
-    }
-
-    private func truncateMetricsFile() {
-        guard let handle = FileHandle(forUpdatingAtPath: metricsFilePath) else { return }
-        defer { try? handle.close() }
-        let fileSize = handle.seekToEndOfFile()
-        guard fileSize > 100_000 else { return }
-
-        // Scan back up to 1 MB for the last NUL separator. Samples are ~38 KB each and the NUL
-        // sits at the END of each document, so a 32 KB tail window frequently contains no NUL at
-        // all and the truncate silently skips (measured 2026-12-08: tail 32 KB = 0 NULs while the
-        // feed sat at 262 MB and grew ~137 MB/h).
-        let scanSize = min(fileSize, 1_048_576)
-        handle.seek(toFileOffset: fileSize - scanSize)
-        let lastData = handle.readDataToEndOfFile()
-        guard let nullIdx = lastData.firstIndex(of: 0) else { return }
-        let cleanData = Data(lastData.suffix(from: lastData.index(after: nullIdx)))
-        guard !cleanData.isEmpty else { return }
-
-        handle.seek(toFileOffset: 0)
-        handle.write(cleanData)
-        handle.truncateFile(atOffset: UInt64(cleanData.count))
     }
 
     private func parseMetrics(_ plist: [String: Any]) {

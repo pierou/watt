@@ -4,13 +4,14 @@
   PROPOSED replacement for /Library/LaunchDaemons/com.watt.powermetrics.plist
   NOT INSTALLED — needs root. Install sequence:
 
-    sudo cp ~/watt/scripts/powermetrics-cycle.sh /usr/local/sbin/powermetrics-cycle.sh
-    sudo chmod 755 /usr/local/sbin/powermetrics-cycle.sh
-    sudo cp ~/watt/scripts/com.watt.powermetrics.plist /Library/LaunchDaemons/com.watt.powermetrics.plist
-    sudo chown root:wheel /Library/LaunchDaemons/com.watt.powermetrics.plist
-    sudo launchctl bootout system /Library/LaunchDaemons/com.watt.powermetrics.plist
-    sudo launchctl bootstrap system /Library/LaunchDaemons/com.watt.powermetrics.plist
-    sudo rm -f /tmp/watt_powermetrics.plist
+    sudo bash ~/watt/scripts/install-cycle-paste.sh
+
+  (or by hand: cp the wrapper to /usr/local/sbin, mkdir -p /Library/Caches/watt, cp this plist,
+  chown root:wheel, bootout + bootstrap, rm -f /tmp/watt_powermetrics.plist)
+
+  2026-12-10 (audit N04): the feed moved from /tmp to root-owned /Library/Caches/watt/powermetrics.plist;
+  the wrapper owns the directory, the truncate and the 640 root:admin mode. Watt's in-app installer
+  prefers this wrapper when /usr/local/sbin/powermetrics-cycle.sh exists.
 
   Why a wrapper and not the plain powermetrics call: the daemon writes at a fixed file offset, so
   truncating the feed frees blocks but the file re-inflates as sparse (measured 2026-12-01: 4.65 GB
