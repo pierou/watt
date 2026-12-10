@@ -540,10 +540,14 @@ class PowerMonitorService: ObservableObject {
     }
 
     private func updateAllReadings() {
-        let battery = readBatteryInfo()
-        let charger = readChargerInfo()
-        let telemetry = readPowerTelemetry()
-        let port = readPortInfo()
+        // F12: ONE full AppleSmartBattery dump per tick, shared by every reader below.
+        // This was four dumps a second before the USB-C work, six after — the same
+        // IORegistry traversal repeated per reader at 1 Hz.
+        let batteryProperties = getAppleSmartBatteryProperties()
+        let battery = readBatteryInfo(properties: batteryProperties)
+        let charger = readChargerInfo(properties: batteryProperties)
+        let telemetry = readPowerTelemetry(properties: batteryProperties)
+        let port = readPortInfo(properties: batteryProperties)
 
         // Read the live system-power meter before the USB pass: a provisional
         // (pre-metering) port row derives its wattage from this value. Smooth it
@@ -556,7 +560,7 @@ class PowerMonitorService: ObservableObject {
         } else {
             systemPowerEMA = systemPowerEMAAlpha * sysNow + (1 - systemPowerEMAAlpha) * systemPowerEMA
         }
-        let usbPorts = readUSBPortPower(systemPowerNow: systemPowerEMA)
+        let usbPorts = readUSBPortPower(properties: batteryProperties, systemPowerNow: systemPowerEMA)
         let magSafeActive = readCCAttachedPorts(prefix: "Port-MagSafe").first != nil
 
         let smcWall = smcReader.readFloat("PDTR") ?? 0
@@ -723,7 +727,7 @@ class PowerMonitorService: ObservableObject {
         return nil
     }
 
-    private func readBatteryInfo() -> BatteryInfo? {
+    private func readBatteryInfo(properties: [String: Any]?) -> BatteryInfo? {
         var info = BatteryInfo()
 
         let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue()
@@ -741,7 +745,7 @@ class PowerMonitorService: ObservableObject {
             }
         }
 
-        guard let properties = getAppleSmartBatteryProperties() else { return info }
+        guard let properties = properties else { return info }
 
         if let voltage = properties["Voltage"] as? Int {
             info.voltage = Double(voltage) / 1000.0
@@ -821,7 +825,7 @@ class PowerMonitorService: ObservableObject {
         return info
     }
 
-    private func readChargerInfo() -> ChargerInfo? {
+    private func readChargerInfo(properties: [String: Any]?) -> ChargerInfo? {
         var charger = ChargerInfo()
 
         if let adapterDetails = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any] {
@@ -833,7 +837,7 @@ class PowerMonitorService: ObservableObject {
             charger.isAppleAdapter = charger.familyCode > 0
         }
 
-        guard let properties = getAppleSmartBatteryProperties() else { return charger }
+        guard let properties = properties else { return charger }
 
         if let external = properties["ExternalConnected"] as? Bool {
             charger.isConnected = external
@@ -884,8 +888,8 @@ class PowerMonitorService: ObservableObject {
         return charger
     }
 
-    private func readPowerTelemetry() -> PowerTelemetry? {
-        guard let properties = getAppleSmartBatteryProperties(),
+    private func readPowerTelemetry(properties: [String: Any]?) -> PowerTelemetry? {
+        guard let properties = properties,
               let powerData = properties["PowerTelemetryData"] as? [String: Any] else { return nil }
 
         var telemetry = PowerTelemetry()
@@ -924,8 +928,8 @@ class PowerMonitorService: ObservableObject {
         return telemetry
     }
 
-    private func readPortInfo() -> PortInfo? {
-        guard let properties = getAppleSmartBatteryProperties(),
+    private func readPortInfo(properties: [String: Any]?) -> PortInfo? {
+        guard let properties = properties,
               let portControllers = properties["PortControllerInfo"] as? [[String: Any]] else { return nil }
 
         var ports: [USBCPort] = []
@@ -960,18 +964,26 @@ class PowerMonitorService: ObservableObject {
     /// `Active` flag) reflects the physical attach within seconds. So a row is
     /// shown while the port is CC-active OR has a live entry: instant
     /// disappearance on unplug, instant "negotiating…" row on replug.
-    private func readUSBPortPower(systemPowerNow: Double) -> [USBPortPower] {
-        guard let properties = getAppleSmartBatteryProperties(),
+    private func readUSBPortPower(properties: [String: Any]?, systemPowerNow: Double) -> [USBPortPower] {
+        guard let properties = properties,
               let entries = properties["PowerOutDetails"] as? [[String: Any]] else { return [] }
 
         var result: [USBPortPower] = []
+        var seenPortIndexes = Set<Int>()
         for (i, entry) in entries.enumerated() {
             let wattsMW = (entry["Watts"] as? Int) ?? 0
             let currentMA = (entry["Current"] as? Int) ?? 0
             guard wattsMW > 50 || currentMA > 10 else { continue }
 
+            // N05: the enumerated fallback (i + 1) can collide with a real PortIndex from
+            // another entry, and the merge logic below assumes indices are unique across
+            // metered and provisional rows. First occurrence wins; duplicates are skipped.
+            let portIndex = entry["PortIndex"] as? Int ?? i + 1
+            guard !seenPortIndexes.contains(portIndex) else { continue }
+            seenPortIndexes.insert(portIndex)
+
             result.append(USBPortPower(
-                portIndex: entry["PortIndex"] as? Int ?? i + 1,
+                portIndex: portIndex,
                 watts: Double(wattsMW) / 1000.0,
                 voltage: Double(entry["AdapterVoltage"] as? Int ?? 0) / 1000.0,
                 current: Double(currentMA) / 1000.0,
@@ -992,7 +1004,7 @@ class PowerMonitorService: ObservableObject {
         let now = Date()
         let usbCPorts = observedUSBCPortNumbers()
         var attached = readUSBPowerInPorts()
-        for event in readPortControllerAttachEvents()
+        for event in readPortControllerAttachEvents(properties: properties)
         where usbCPorts.isEmpty || usbCPorts.contains(event.port) {
             var tracker = usbPortTrackers[event.port] ?? USBPortTrackerState()
             if tracker.attach < 0 {
@@ -1056,8 +1068,8 @@ class PowerMonitorService: ObservableObject {
     /// the physical port (validated by unplugging devices one at a time);
     /// this machine carries a 4th controller for the MagSafe wall contract,
     /// which callers must exclude via `observedUSBCPortNumbers()`.
-    private func readPortControllerAttachEvents() -> [USBControllerEvent] {
-        guard let properties = getAppleSmartBatteryProperties(),
+    private func readPortControllerAttachEvents(properties: [String: Any]?) -> [USBControllerEvent] {
+        guard let properties = properties,
               let controllers = properties["PortControllerInfo"] as? [[String: Any]] else { return [] }
 
         return controllers.enumerated().map { index, controller in
@@ -1163,6 +1175,10 @@ class PowerMonitorService: ObservableObject {
         var serviceIterator: io_iterator_t = 0
         let matchingDict = IOServiceNameMatching("AppleSmartBattery")
 
+        // No manual CFRelease of matchingDict on the failure path: the current SDK header
+        // (IOKitLib.h, IOServiceGetMatchingServices) states one reference is ALWAYS consumed
+        // by the function, success or not — the 2026-11-14 audit's leak claim (F12) was wrong,
+        // and adding a release here would double-free.
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &serviceIterator) == KERN_SUCCESS else {
             return nil
         }
