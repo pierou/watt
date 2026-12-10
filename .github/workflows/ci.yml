@@ -1,19 +1,24 @@
 name: CI
 
+# Self-hosted runner on the maintainer's Mac (pvj-mac, labels: self-hosted, watt).
+#
+# WHY NOT macos-15 hosted: GitHub's macOS arm64 pool is capacity-constrained — runs sat
+# queued ~15 min and then died with "The job was not acquired by Runner of type hosted".
+# A local runner has no queue and no minute cost.
+#
+# WHY THERE IS NO `pull_request` TRIGGER: the repo is public and this runner executes jobs
+# as the maintainer's user on their daily-driver Mac. Only pushes to main (and manual
+# dispatch) can run here — no third-party code, ever. If that ever changes, re-add the
+# trigger only behind a hosted-runner job, never this one.
 on:
   push:
-    branches: [main]
-  pull_request:
     branches: [main]
   workflow_dispatch:
 
 jobs:
   build:
     name: Build from a clean clone (ad-hoc signed)
-    # macos-14 images were retired on GitHub-hosted runners (2026-12): every run died in ~2 s
-    # with "The configuration 'macos-14-arm64-us-default' is not supported". Pinned explicitly,
-    # not `latest`, so the toolchain printed in the job log means something.
-    runs-on: macos-15
+    runs-on: [self-hosted, watt]
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +35,13 @@ jobs:
       # not a prerequisite a contributor is expected to have run.
       - name: Generate project
         run: xcodegen generate
+
+      # The suite has never run on CI before (2026-12-10 audit, N01/F16): this is the step
+      # that proves the exit-code capture (568ab71) and the zero-test guard (F27) work on a
+      # real runner. The hosted test of an LSUIElement app host works here because the
+      # self-hosted runner lives in a GUI session.
+      - name: Run unit tests
+        run: make test SIGN_IDENTITY=
 
       - name: Build (Debug)
         run: make build SIGN_IDENTITY=
