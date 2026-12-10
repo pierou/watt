@@ -619,7 +619,7 @@ struct HistorySection: View {
         NativeSectionView(id: "statistics", title: "Statistics") {
             VStack(spacing: 8) {
                 PowerGraph(readings: powerMonitor.energyHistory)
-                    .frame(height: 32)
+                    .frame(height: 72)
 
                 Divider()
                     .opacity(0.3)
@@ -699,12 +699,19 @@ struct PowerGraph: View {
 
                 let step = size.width / CGFloat(readings.count - 1)
 
+                // A few points of headroom above the 150 W line so its label
+                // can sit above the line like every other graduation. The curve
+                // uses the same mapping, so the scale stays honest.
+                let topPad: CGFloat = 7
+                func yFor(_ watts: Double) -> CGFloat {
+                    min(max(topPad + (size.height - topPad) * (1 - CGFloat(watts / Self.axisMaxW)), 0.5), size.height - 0.5)
+                }
+
                 var fillPath = Path()
                 fillPath.move(to: CGPoint(x: 0, y: size.height))
                 for (i, power) in powerValues.enumerated() {
                     let x = CGFloat(i) * step
-                    let y = size.height * (1 - CGFloat(power / Self.axisMaxW))
-                    fillPath.addLine(to: CGPoint(x: x, y: y))
+                    fillPath.addLine(to: CGPoint(x: x, y: yFor(power)))
                 }
                 fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
                 fillPath.closeSubpath()
@@ -712,7 +719,7 @@ struct PowerGraph: View {
                 var strokePath = Path()
                 for (i, power) in powerValues.enumerated() {
                     let x = CGFloat(i) * step
-                    let y = size.height * (1 - CGFloat(power / Self.axisMaxW))
+                    let y = yFor(power)
                     if i == 0 { strokePath.move(to: CGPoint(x: x, y: y)) }
                     else { strokePath.addLine(to: CGPoint(x: x, y: y)) }
                 }
@@ -732,10 +739,11 @@ struct PowerGraph: View {
                     style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
                 )
 
-                // Y-axis graduations every 50 W: faint dashed rules with a tiny
-                // value, so the fixed 0…150 W scale is readable at a glance.
-                for v in stride(from: 50.0, through: Self.axisMaxW - 1, by: 50.0) {
-                    let y = size.height * (1 - CGFloat(v / Self.axisMaxW))
+                // Y-axis graduations every 50 W, including the 0 and 150 W
+                // bounds: faint dashed rules with a tiny value, so the fixed
+                // 0…150 W scale is readable at a glance.
+                for v in stride(from: 0.0, through: Self.axisMaxW, by: 50.0) {
+                    let y = yFor(v)
                     var rule = Path()
                     rule.move(to: CGPoint(x: 0, y: y))
                     rule.addLine(to: CGPoint(x: size.width, y: y))
@@ -749,6 +757,8 @@ struct PowerGraph: View {
                             .font(.system(size: 7, weight: .medium))
                             .foregroundColor(.secondary)
                     )
+                    // Every label above its line; the top pad keeps "150" on
+                    // canvas, and "0" sits just above the bottom edge.
                     context.draw(label, at: CGPoint(x: 9, y: y - 4), anchor: .center)
                 }
             }
